@@ -13,11 +13,11 @@ pub mod keybinds;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{EventLoop, Interest, Mode, PostAction};
+use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use keybinds::{Action, KeybindTable};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustix::net::{
@@ -839,12 +839,13 @@ impl ShakeWm {
 
         let mut event_loop: EventLoop<'_, RuntimeState> = EventLoop::try_new()?;
         let handle = event_loop.handle();
+        let accept_handle = handle.clone();
 
         handle
             .insert_source(
                 Generic::new(listener, Interest::READ, Mode::Level),
-                |_readiness, fd, state| {
-                    handle_ipc_accept(fd, state);
+                move |_readiness, fd, _state| {
+                    accept_ipc_clients(fd, &accept_handle);
                     Ok(PostAction::Continue)
                 },
             )
@@ -1046,36 +1047,59 @@ fn bind_ipc_socket(path: &Path) -> Result<OwnedFd, WmError> {
     Ok(fd)
 }
 
-fn handle_ipc_accept(listener: &OwnedFd, state: &mut RuntimeState) {
-    while let Ok(client_fd) = accept_with(listener.as_fd(), SocketFlags::CLOEXEC) {
+/// Maximum idle/read duration permitted for a single IPC client connection.
+const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn accept_ipc_clients(listener: &OwnedFd, handle: &LoopHandle<'_, RuntimeState>) {
+    while let Ok(client_fd) = accept_with(
+        listener.as_fd(),
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+    ) {
         let mut buf = Vec::with_capacity(256);
-        let mut chunk = [0u8; 4096];
-        loop {
-            match recv(&client_fd, &mut chunk, RecvFlags::empty()) {
-                Ok((0, _)) | Err(_) => break,
-                Ok((n, _)) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    match try_decode_frame::<IpcRequest>(&mut buf) {
-                        Ok(Some(req)) => {
-                            let resp = state.handle_ipc(req);
-                            if let Ok(encoded) = encode_frame(&resp) {
-                                let _ = send(&client_fd, &encoded, SendFlags::NOSIGNAL);
-                            }
-                            break;
+        let started = Instant::now();
+        let _ = handle.insert_source(
+            Generic::new(client_fd, Interest::READ, Mode::Level),
+            move |_readiness, fd, state| {
+                if started.elapsed() > IPC_CLIENT_TIMEOUT {
+                    return Ok(PostAction::Remove);
+                }
+                Ok(poll_ipc_client(fd, &mut buf, state))
+            },
+        );
+    }
+}
+
+fn poll_ipc_client(client_fd: &OwnedFd, buf: &mut Vec<u8>, state: &mut RuntimeState) -> PostAction {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match recv(client_fd, &mut chunk, RecvFlags::empty()) {
+            Ok((0, _)) => return PostAction::Remove,
+            Ok((n, _)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                match try_decode_frame::<IpcRequest>(buf) {
+                    Ok(Some(req)) => {
+                        let resp = state.handle_ipc(req);
+                        if let Ok(encoded) = encode_frame(&resp) {
+                            let _ = send(client_fd, &encoded, SendFlags::NOSIGNAL);
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            let resp = IpcResponse::Error {
-                                message: err.to_string(),
-                            };
-                            if let Ok(encoded) = encode_frame(&resp) {
-                                let _ = send(&client_fd, &encoded, SendFlags::NOSIGNAL);
-                            }
-                            break;
+                        return PostAction::Remove;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let resp = IpcResponse::Error {
+                            message: err.to_string(),
+                        };
+                        if let Ok(encoded) = encode_frame(&resp) {
+                            let _ = send(client_fd, &encoded, SendFlags::NOSIGNAL);
                         }
+                        return PostAction::Remove;
                     }
                 }
             }
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => {
+                return PostAction::Continue;
+            }
+            Err(_) => return PostAction::Remove,
         }
     }
 }

@@ -166,7 +166,7 @@ jobs:
               echo "::error::Commit $commit is missing a valid DCO Signed-off-by trailer."
               exit 1
             fi
-          done < <(git rev-list "$RANGE")
+          done < <(git rev-list --no-merges "$RANGE")
 
       - name: REUSE SPDX lint
         uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
