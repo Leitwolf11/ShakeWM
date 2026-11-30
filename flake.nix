@@ -45,6 +45,7 @@
             rustc
             clippy
             rustfmt
+            git-town
             xorg.xorgserver
           ];
         };

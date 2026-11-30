@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+# Git Town configuration for ShakeWM
+# Enforces linear history (rebase) and PR-based shipping via the GitHub API
+# to match the `main-protection` branch ruleset.
+
+[branches]
+main = "main"
+perennials = []
+
+[create]
+new-branch-type = "feature"
+
+[hosting]
+forge-type = "github"
+origin-hostname = "github.com"
+github-connector = "gh"
+
+[ship]
+strategy = "api"
+delete-tracking-branch = false
+
+[sync]
+feature-strategy = "rebase"
+perennial-strategy = "ff-only"
+prototype-strategy = "rebase"
+tags = true
+upstream = true
