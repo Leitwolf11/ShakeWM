@@ -1,23 +1,24 @@
 // SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
 // SPDX-License-Identifier: BSD-2-Clause OR ISC
 
-//! `shakectl` — CLI controller communicating with `shakewm` over a Unix domain socket.
+//! `shakectl` — Minimal Unix domain socket + `MessagePack` CLI controller for `ShakeWM`.
+//!
+//! Runtime window manager actions are executed via `shakectl dispatch '<Rhai code>'`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recv,
     send, socket_with,
 };
 use shakewm_protocol::{
-    FocusDirection, IpcRequest, IpcResponse, LayoutKind, ProtocolError, default_socket_path,
-    encode_frame, try_decode_frame,
+    IpcRequest, IpcResponse, ProtocolError, default_socket_path, encode_frame, try_decode_frame,
 };
 use thiserror::Error;
 
-/// Control a running `ShakeWM` instance over its Unix domain socket.
+/// Control a running `ShakeWM` instance over its Unix domain socket (`MessagePack`).
 #[derive(Debug, Parser)]
 #[command(name = "shakectl", version, about)]
 struct Cli {
@@ -40,50 +41,15 @@ enum Command {
     Ping,
     /// Reload `main.rhai`.
     Reload,
-    /// Switch the active workspace layout.
-    Layout {
-        /// Layout name (`master-stack`, `dwindle`, `floating`, or a custom Rhai layout name).
-        name: String,
-    },
-    /// Move focus to the next or previous window.
-    Focus {
-        /// Focus cycle direction.
-        direction: CliDirection,
-    },
-    /// Close the currently focused window.
-    Close,
-    /// Switch to a zero-based workspace index.
-    Workspace {
-        /// Target workspace index (0-based).
-        index: usize,
-    },
-    /// Move the focused window to a zero-based workspace index.
-    MoveToWorkspace {
-        /// Destination workspace index (0-based).
-        index: usize,
-    },
-    /// Toggle floating mode on the focused window.
-    ToggleFloating,
-    /// Spawn a shell command via `ShakeWM`.
-    Spawn {
-        /// Command string to execute.
-        command: String,
-    },
-    /// Dispatch a Rhai snippet (equivalent to `hyprctl dispatch` with Rhai syntax).
+    /// Evaluate an unsandboxed Rhai snippet against the running WM.
     Dispatch {
-        /// Rhai code to evaluate (e.g. `'layout("dwindle"); workspace(2)'`).
+        /// Rhai code to execute (e.g. `'layout("dwindle"); workspace(2)'`).
         code: String,
     },
-    /// Query window manager state.
+    /// Query window manager state (monitors, workspaces, windows, layout).
     State,
     /// Terminate `shakewm`.
     Quit,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliDirection {
-    Next,
-    Prev,
 }
 
 #[derive(Debug, Error)]
@@ -125,15 +91,6 @@ fn send_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse,
     }
 }
 
-fn parse_layout(name: &str) -> LayoutKind {
-    match name {
-        "master-stack" => LayoutKind::MasterStack,
-        "dwindle" => LayoutKind::Dwindle,
-        "floating" => LayoutKind::Floating,
-        other => LayoutKind::Custom(other.to_owned()),
-    }
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let socket = cli.socket.unwrap_or_else(|| default_socket_path(None));
@@ -141,20 +98,6 @@ fn main() -> ExitCode {
     let request = match cli.command {
         Command::Ping => IpcRequest::Ping,
         Command::Reload => IpcRequest::Reload,
-        Command::Layout { name } => IpcRequest::SetLayout {
-            layout: parse_layout(&name),
-        },
-        Command::Focus { direction } => IpcRequest::Focus {
-            direction: match direction {
-                CliDirection::Next => FocusDirection::Next,
-                CliDirection::Prev => FocusDirection::Prev,
-            },
-        },
-        Command::Close => IpcRequest::CloseFocused,
-        Command::Workspace { index } => IpcRequest::SwitchWorkspace { workspace: index },
-        Command::MoveToWorkspace { index } => IpcRequest::MoveToWorkspace { workspace: index },
-        Command::ToggleFloating => IpcRequest::ToggleFloating,
-        Command::Spawn { command } => IpcRequest::Spawn { command },
         Command::Dispatch { code } => IpcRequest::Dispatch { code },
         Command::State => IpcRequest::QueryState,
         Command::Quit => IpcRequest::Quit,

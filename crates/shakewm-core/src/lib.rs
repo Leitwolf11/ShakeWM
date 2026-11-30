@@ -8,7 +8,9 @@
 //! `rustix` Unix domain socket IPC server, `shakebar` 2D status bar rendering, and
 //! `shakewm-config` Rhai hot-reloading.
 
+pub mod ewmh;
 pub mod keybinds;
+pub mod monitors;
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -18,7 +20,9 @@ use std::time::{Duration, Instant};
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
+use ewmh::{EwmhState, Strut, apply_struts};
 use keybinds::{Action, KeybindTable, parse_action};
+use monitors::{cycle_monitor_index, discover_monitors, enable_randr_events};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, accept_with,
@@ -28,8 +32,8 @@ use shakebar::{BarContent, BarRenderer};
 use shakewm_config::{ConfigWatcher, LoadedConfig, default_config_path, load_from_path};
 use shakewm_layout::{LayoutEngine, LayoutParams};
 use shakewm_protocol::{
-    FocusDirection, IpcRequest, IpcResponse, LayoutKind, Rect, WindowId, WmStateSnapshot,
-    WorkspaceId, default_socket_path, encode_frame, try_decode_frame,
+    FocusDirection, IpcRequest, IpcResponse, LayoutKind, MonitorInfo, Rect, WindowId,
+    WmStateSnapshot, WorkspaceId, default_socket_path, encode_frame, try_decode_frame,
 };
 use thiserror::Error;
 use x11rb::connection::Connection;
@@ -108,6 +112,7 @@ struct WorkspaceState {
     floating: FxHashSet<WindowId>,
     floating_rects: FxHashMap<WindowId, Rect>,
     focused: Option<WindowId>,
+    fullscreen: Option<WindowId>,
 }
 
 impl WorkspaceState {
@@ -118,6 +123,7 @@ impl WorkspaceState {
             floating: FxHashSet::default(),
             floating_rects: FxHashMap::default(),
             focused: None,
+            fullscreen: None,
         }
     }
 
@@ -135,6 +141,10 @@ struct RuntimeState {
     screen_num: usize,
     root: WindowId,
     screen_rect: Rect,
+    ewmh: EwmhState,
+    monitors: Vec<MonitorInfo>,
+    active_monitor: usize,
+    dock_struts: FxHashMap<WindowId, Strut>,
     bar_window: Option<WindowId>,
     bar_gc: Option<u32>,
     bar_renderer: BarRenderer,
@@ -163,23 +173,38 @@ impl RuntimeState {
         &mut self.workspaces[self.active_workspace]
     }
 
+    fn active_monitor_rect(&self) -> Rect {
+        self.monitors
+            .get(self.active_monitor)
+            .map_or(self.screen_rect, |m| m.rect)
+    }
+
     fn work_area(&self) -> Rect {
-        let bar_h = if self.loaded.config.bar.enabled {
-            self.loaded.config.bar.height
-        } else {
-            0
-        };
-        Rect::new(
-            self.screen_rect.x,
-            self.screen_rect.y.saturating_add(bar_h.cast_signed()),
-            self.screen_rect.width,
-            self.screen_rect.height.saturating_sub(bar_h).max(1),
-        )
+        let mon = self.active_monitor_rect();
+        let mut struts: Vec<Strut> = self.dock_struts.values().copied().collect();
+        if self.loaded.config.bar.enabled && self.current_ws().fullscreen.is_none() {
+            struts.push(Strut {
+                top: self.loaded.config.bar.height,
+                ..Strut::default()
+            });
+        }
+        apply_struts(mon, &struts)
     }
 
     fn relayout(&mut self) {
         #[cfg(feature = "tracy")]
         let _span = tracy_client::span!("relayout");
+
+        if let Some(fs_win) = self.current_ws().fullscreen {
+            let mon = self.active_monitor_rect();
+            if let Some(bar_win) = self.bar_window {
+                let _ = self.conn.unmap_window(bar_win);
+            }
+            self.apply_fullscreen_geometry(fs_win, mon);
+            self.sync_ewmh();
+            let _ = self.conn.flush();
+            return;
+        }
 
         let work_area = self.work_area();
         let params = LayoutParams {
@@ -227,8 +252,58 @@ impl RuntimeState {
             );
         }
 
+        self.sync_ewmh();
         self.redraw_bar();
         let _ = self.conn.flush();
+    }
+
+    fn apply_fullscreen_geometry(&self, win: WindowId, mon: Rect) {
+        if let Some(frame_info) = self.frames.get(&win) {
+            let _ = self.conn.configure_window(
+                frame_info.frame,
+                &ConfigureWindowAux::new()
+                    .x(mon.x)
+                    .y(mon.y)
+                    .width(mon.width)
+                    .height(mon.height)
+                    .border_width(0)
+                    .stack_mode(StackMode::ABOVE),
+            );
+            let _ = self.conn.configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .x(0)
+                    .y(0)
+                    .width(mon.width)
+                    .height(mon.height)
+                    .border_width(0),
+            );
+        } else {
+            let _ = self.conn.configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .x(mon.x)
+                    .y(mon.y)
+                    .width(mon.width)
+                    .height(mon.height)
+                    .border_width(0)
+                    .stack_mode(StackMode::ABOVE),
+            );
+        }
+    }
+
+    fn sync_ewmh(&self) {
+        let all_clients: Vec<WindowId> = self
+            .workspaces
+            .iter()
+            .flat_map(|ws| ws.windows.iter().copied())
+            .collect();
+        self.ewmh
+            .update_client_list(&self.conn, self.root, &all_clients);
+        self.ewmh
+            .update_active_window(&self.conn, self.root, self.current_ws().focused);
+        self.ewmh
+            .update_current_desktop(&self.conn, self.root, self.active_workspace);
     }
 
     fn snapshot(&self) -> WmStateSnapshot {
@@ -237,13 +312,16 @@ impl RuntimeState {
         floating.sort_unstable();
         WmStateSnapshot {
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            active_monitor: self.active_monitor,
+            monitors: self.monitors.clone(),
             active_workspace: self.active_workspace,
             workspace_count: self.workspaces.len(),
             layout: ws.layout.clone(),
             focused_window: ws.focused,
+            fullscreen_window: ws.fullscreen,
             managed_windows: ws.windows.clone(),
             floating_windows: floating,
-            screen: self.screen_rect,
+            screen: self.active_monitor_rect(),
         }
     }
 
@@ -580,13 +658,94 @@ impl RuntimeState {
         self.relayout();
     }
 
+    fn toggle_fullscreen(&mut self, target: Option<WindowId>) {
+        let Some(win) = target.or_else(|| self.current_ws().focused) else {
+            return;
+        };
+        let now_fs = if self.current_ws().fullscreen == Some(win) {
+            self.current_ws_mut().fullscreen = None;
+            false
+        } else {
+            if let Some(prev) = self.current_ws().fullscreen {
+                self.ewmh.set_fullscreen_state(&self.conn, prev, false);
+            }
+            self.current_ws_mut().fullscreen = Some(win);
+            true
+        };
+        self.ewmh.set_fullscreen_state(&self.conn, win, now_fs);
+        self.relayout();
+    }
+
+    fn focus_monitor(&mut self, dir: FocusDirection) {
+        let next = cycle_monitor_index(self.active_monitor, self.monitors.len(), dir);
+        if next == self.active_monitor {
+            return;
+        }
+        self.active_monitor = next;
+        if let Some(bar_win) = self.bar_window {
+            let mon = self.active_monitor_rect();
+            let _ = self.conn.configure_window(
+                bar_win,
+                &ConfigureWindowAux::new()
+                    .x(mon.x)
+                    .y(mon.y)
+                    .width(mon.width)
+                    .height(self.loaded.config.bar.height),
+            );
+        }
+        if let Some(mon_ws) = self.monitors.get(next).map(|m| m.active_workspace)
+            && mon_ws < self.workspaces.len()
+        {
+            self.switch_workspace(mon_ws);
+            return;
+        }
+        self.relayout();
+    }
+
+    fn move_focused_to_monitor(&mut self, dir: FocusDirection) {
+        let next = cycle_monitor_index(self.active_monitor, self.monitors.len(), dir);
+        if next == self.active_monitor {
+            return;
+        }
+        if let Some(target_ws) = self.monitors.get(next).map(|m| m.active_workspace)
+            && target_ws < self.workspaces.len()
+        {
+            self.move_focused_to_workspace(target_ws);
+        }
+    }
+
+    fn close_window(&self, win: WindowId) {
+        if !self.ewmh.try_send_delete_window(&self.conn, win) {
+            let _ = self.conn.destroy_window(win);
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn refresh_monitors(&mut self) {
+        self.monitors = discover_monitors(&self.conn, self.root, self.screen_rect);
+        if self.active_monitor >= self.monitors.len() {
+            self.active_monitor = 0;
+        }
+        if let Some(bar_win) = self.bar_window {
+            let mon = self.active_monitor_rect();
+            let _ = self.conn.configure_window(
+                bar_win,
+                &ConfigureWindowAux::new()
+                    .x(mon.x)
+                    .y(mon.y)
+                    .width(mon.width)
+                    .height(self.loaded.config.bar.height),
+            );
+        }
+        self.relayout();
+    }
+
     fn dispatch_action(&mut self, action: Action) {
         match action {
             Action::Spawn(cmd) => spawn_command(&cmd),
             Action::Close => {
                 if let Some(win) = self.current_ws().focused {
-                    let _ = self.conn.destroy_window(win);
-                    let _ = self.conn.flush();
+                    self.close_window(win);
                 }
             }
             Action::Reload => {
@@ -600,6 +759,9 @@ impl RuntimeState {
                 self.relayout();
             }
             Action::ToggleFloating => self.toggle_floating(),
+            Action::ToggleFullscreen => self.toggle_fullscreen(None),
+            Action::FocusMonitor(dir) => self.focus_monitor(dir),
+            Action::MoveToMonitor(dir) => self.move_focused_to_monitor(dir),
             Action::Quit => self.should_quit = true,
         }
     }
@@ -630,14 +792,23 @@ impl RuntimeState {
     }
 
     fn manage_window(&mut self, win: WindowId) {
-        let title = read_string_property(&self.conn, win, AtomEnum::WM_NAME);
+        if self.ewmh.is_dock_window(&self.conn, win) {
+            let _ = self.conn.map_window(win);
+            if let Some(strut) = self.ewmh.read_strut(&self.conn, win) {
+                self.dock_struts.insert(win, strut);
+            }
+            self.relayout();
+            return;
+        }
+
+        let title = self.ewmh.read_window_title(&self.conn, win);
         let class = read_string_property(&self.conn, win, AtomEnum::WM_CLASS);
         if !title.is_empty() {
             self.window_titles.insert(win, title.clone());
         }
 
         let mut target_ws = self.active_workspace;
-        let mut should_float = false;
+        let mut should_float = self.ewmh.is_floating_window_type(&self.conn, win);
         for rule in &self.loaded.config.rules {
             if rule.matches(&class, &title) {
                 if let Some(ws_idx) = rule.workspace
@@ -685,6 +856,10 @@ impl RuntimeState {
     }
 
     fn remove_window(&mut self, win: WindowId) {
+        if self.dock_struts.remove(&win).is_some() {
+            self.relayout();
+            return;
+        }
         self.destroy_frame(win);
         let mut changed_active = false;
         for (idx, ws) in self.workspaces.iter_mut().enumerate() {
@@ -692,6 +867,9 @@ impl RuntimeState {
                 ws.windows.remove(pos);
                 ws.floating.remove(&win);
                 ws.floating_rects.remove(&win);
+                if ws.fullscreen == Some(win) {
+                    ws.fullscreen = None;
+                }
                 if ws.focused == Some(win) {
                     ws.focused = ws.windows.last().copied();
                 }
@@ -797,6 +975,56 @@ impl RuntimeState {
         let _ = self.conn.flush();
     }
 
+    fn handle_button_press(
+        &mut self,
+        event_win: WindowId,
+        child: WindowId,
+        detail: u8,
+        event_x: i16,
+        root_x: i16,
+        root_y: i16,
+    ) {
+        if Some(event_win) == self.bar_window {
+            if let Some(ws) =
+                BarRenderer::workspace_hit_test(i32::from(event_x), self.workspaces.len())
+            {
+                self.switch_workspace(ws);
+            }
+            return;
+        }
+        let target = if let Some(&client) = self.frame_to_client.get(&event_win) {
+            Some(client)
+        } else if child != x11rb::NONE {
+            Some(self.frame_to_client.get(&child).copied().unwrap_or(child))
+        } else {
+            None
+        };
+        if let Some(client) = target {
+            self.start_pointer_drag(client, detail, root_x, root_y);
+        }
+    }
+
+    fn handle_client_message(&mut self, window: WindowId, msg_type: u32, data: [u32; 5]) {
+        if msg_type != self.ewmh.atoms._NET_WM_STATE {
+            return;
+        }
+        let is_fs = data[1] == self.ewmh.atoms._NET_WM_STATE_FULLSCREEN
+            || data[2] == self.ewmh.atoms._NET_WM_STATE_FULLSCREEN;
+        if !is_fs {
+            return;
+        }
+        match data[0] {
+            0 if self.current_ws().fullscreen == Some(window) => {
+                self.toggle_fullscreen(Some(window));
+            }
+            1 if self.current_ws().fullscreen != Some(window) => {
+                self.toggle_fullscreen(Some(window));
+            }
+            2 => self.toggle_fullscreen(Some(window)),
+            _ => {}
+        }
+    }
+
     fn handle_x11_events(&mut self) {
         while let Ok(Some(event)) = self.conn.poll_for_event() {
             match event {
@@ -833,30 +1061,10 @@ impl RuntimeState {
                         self.dispatch_action(action);
                     }
                 }
-                Event::ButtonPress(ev) if Some(ev.event) == self.bar_window => {
-                    if let Some(ws) = BarRenderer::workspace_hit_test(
-                        i32::from(ev.event_x),
-                        self.workspaces.len(),
-                    ) {
-                        self.switch_workspace(ws);
-                    }
-                }
                 Event::ButtonPress(ev) => {
-                    let target = if let Some(&client) = self.frame_to_client.get(&ev.event) {
-                        Some(client)
-                    } else if ev.child != x11rb::NONE {
-                        Some(
-                            self.frame_to_client
-                                .get(&ev.child)
-                                .copied()
-                                .unwrap_or(ev.child),
-                        )
-                    } else {
-                        None
-                    };
-                    if let Some(client) = target {
-                        self.start_pointer_drag(client, ev.detail, ev.root_x, ev.root_y);
-                    }
+                    self.handle_button_press(
+                        ev.event, ev.child, ev.detail, ev.event_x, ev.root_x, ev.root_y,
+                    );
                 }
                 Event::MotionNotify(ev) if self.drag.is_some() => {
                     self.update_pointer_drag(ev.root_x, ev.root_y);
@@ -866,14 +1074,23 @@ impl RuntimeState {
                     let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
                     let _ = self.conn.flush();
                 }
-                Event::PropertyNotify(ev) if ev.atom == u32::from(AtomEnum::WM_NAME) => {
-                    let title = read_string_property(&self.conn, ev.window, AtomEnum::WM_NAME);
+                Event::PropertyNotify(ev)
+                    if ev.atom == u32::from(AtomEnum::WM_NAME)
+                        || ev.atom == self.ewmh.atoms._NET_WM_NAME =>
+                {
+                    let title = self.ewmh.read_window_title(&self.conn, ev.window);
                     if !title.is_empty() {
                         self.window_titles.insert(ev.window, title);
                         self.redraw_titlebar(ev.window);
                         self.redraw_bar();
                         let _ = self.conn.flush();
                     }
+                }
+                Event::ClientMessage(ev) => {
+                    self.handle_client_message(ev.window, ev.type_, ev.data.as_data32());
+                }
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                    self.refresh_monitors();
                 }
                 Event::Expose(ev) if Some(ev.window) == self.bar_window => {
                     self.redraw_bar();
@@ -908,60 +1125,6 @@ impl RuntimeState {
                 },
                 Err(message) => IpcResponse::Error { message },
             },
-            IpcRequest::SetLayout { layout } => {
-                self.dispatch_action(Action::SetLayout(layout));
-                IpcResponse::Ok {
-                    message: Some("layout updated".to_owned()),
-                }
-            }
-            IpcRequest::Focus { direction } => {
-                self.dispatch_action(Action::Focus(direction));
-                IpcResponse::Ok { message: None }
-            }
-            IpcRequest::CloseFocused => {
-                self.dispatch_action(Action::Close);
-                IpcResponse::Ok { message: None }
-            }
-            IpcRequest::SwitchWorkspace { workspace } => {
-                if workspace >= self.workspaces.len() {
-                    return IpcResponse::Error {
-                        message: format!(
-                            "workspace {workspace} out of range (0..{})",
-                            self.workspaces.len()
-                        ),
-                    };
-                }
-                self.switch_workspace(workspace);
-                IpcResponse::Ok {
-                    message: Some(format!("switched to workspace {workspace}")),
-                }
-            }
-            IpcRequest::MoveToWorkspace { workspace } => {
-                if workspace >= self.workspaces.len() {
-                    return IpcResponse::Error {
-                        message: format!(
-                            "workspace {workspace} out of range (0..{})",
-                            self.workspaces.len()
-                        ),
-                    };
-                }
-                self.move_focused_to_workspace(workspace);
-                IpcResponse::Ok {
-                    message: Some(format!("moved focused window to workspace {workspace}")),
-                }
-            }
-            IpcRequest::ToggleFloating => {
-                self.toggle_floating();
-                IpcResponse::Ok {
-                    message: Some("toggled floating".to_owned()),
-                }
-            }
-            IpcRequest::Spawn { command } => {
-                spawn_command(&command);
-                IpcResponse::Ok {
-                    message: Some(format!("spawned `{command}`")),
-                }
-            }
             IpcRequest::Dispatch { code } => {
                 let snapshot = self.snapshot();
                 match self.loaded.eval_dispatch(&code, &snapshot) {
@@ -1023,11 +1186,16 @@ impl ShakeWm {
         keybinds.grab_all(&conn, root, &xkb_keymap);
         grab_pointer_buttons(&conn, root);
 
+        let ewmh = EwmhState::init(&conn, root, screen_num)?;
+        ewmh.update_desktops(&conn, root, &loaded.config.workspaces);
+        enable_randr_events(&conn, root);
+        let monitors = discover_monitors(&conn, root, screen_rect);
+
         let (bar_window, bar_gc) = create_bar_window(
             &conn,
             screen_num,
             root,
-            screen_rect.width,
+            monitors.first().map_or(screen_rect.width, |m| m.rect.width),
             loaded.config.bar.height,
         )?;
 
@@ -1048,6 +1216,10 @@ impl ShakeWm {
             screen_num,
             root,
             screen_rect,
+            ewmh,
+            monitors,
+            active_monitor: 0,
+            dock_struts: FxHashMap::default(),
             bar_window: Some(bar_window),
             bar_gc: Some(bar_gc),
             bar_renderer: BarRenderer::new(),
@@ -1108,6 +1280,7 @@ impl ShakeWm {
         })?;
 
         state.unframe_all_on_exit();
+        state.ewmh.cleanup(&state.conn);
         let _ = std::fs::remove_file(&socket_path);
         Ok(())
     }

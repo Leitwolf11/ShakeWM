@@ -28,6 +28,12 @@ pub enum Action {
     SetLayout(LayoutKind),
     /// Toggle floating mode on the focused window.
     ToggleFloating,
+    /// Toggle fullscreen mode on the focused window.
+    ToggleFullscreen,
+    /// Cycle focus to the next or previous monitor.
+    FocusMonitor(FocusDirection),
+    /// Move the focused window to the next or previous monitor.
+    MoveToMonitor(FocusDirection),
     /// Terminate `ShakeWM`.
     Quit,
 }
@@ -175,7 +181,12 @@ pub fn parse_action(input: &str) -> Option<Action> {
         "reload" => Some(Action::Reload),
         "focus:next" => Some(Action::Focus(FocusDirection::Next)),
         "focus:prev" => Some(Action::Focus(FocusDirection::Prev)),
+        "focus-monitor:next" => Some(Action::FocusMonitor(FocusDirection::Next)),
+        "focus-monitor:prev" => Some(Action::FocusMonitor(FocusDirection::Prev)),
+        "move-monitor:next" => Some(Action::MoveToMonitor(FocusDirection::Next)),
+        "move-monitor:prev" => Some(Action::MoveToMonitor(FocusDirection::Prev)),
         "toggle-floating" => Some(Action::ToggleFloating),
+        "toggle-fullscreen" => Some(Action::ToggleFullscreen),
         "quit" => Some(Action::Quit),
         _ => None,
     }

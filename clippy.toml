@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+msrv = "1.100"
+cognitive-complexity-threshold = 20
+too-many-lines-threshold = 100
+too-many-arguments-threshold = 7
+type-complexity-threshold = 200
+enum-variant-size-threshold = 256
+max-struct-bools = 4
+max-fn-params-bools = 3
+allow-unwrap-in-tests = false
+allow-expect-in-tests = false
+allow-panic-in-tests = false
+allow-dbg-in-tests = false
+doc-valid-idents = [
+    "ShakeWM",
+    "ShakeBar",
+    "MessagePack",
+    "SemVer",
+    "XRandR",
+    "EWMH",
+    "ICCCM",
+    "NixOS",
+    "ArchLinux",
+    "VoidLinux",
+    "NumLock",
+    "CapsLock",
+    "GitHub",
+    "Codecov",
+    "Codacy",
+    "..",
+]

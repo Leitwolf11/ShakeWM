@@ -91,6 +91,10 @@ pub enum FocusDirection {
 }
 
 /// Request sent from `shakectl` to `shakewm` over the Unix domain socket.
+///
+/// All runtime window manager actions (switching layouts, workspaces, monitors, floating,
+/// fullscreen, spawning, closing, etc.) are executed through [`IpcRequest::Dispatch`] using
+/// Rhai syntax.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum IpcRequest {
@@ -98,36 +102,7 @@ pub enum IpcRequest {
     Ping,
     /// Reload `$XDG_CONFIG_HOME/ShakeWM/main.rhai`.
     Reload,
-    /// Switch the active workspace layout.
-    SetLayout {
-        /// Target layout to activate.
-        layout: LayoutKind,
-    },
-    /// Move focus to the next or previous window.
-    Focus {
-        /// Direction to move focus.
-        direction: FocusDirection,
-    },
-    /// Request the focused window to close gracefully.
-    CloseFocused,
-    /// Switch to the zero-based workspace index.
-    SwitchWorkspace {
-        /// Target workspace index.
-        workspace: WorkspaceId,
-    },
-    /// Move the focused window to the zero-based workspace index.
-    MoveToWorkspace {
-        /// Destination workspace index.
-        workspace: WorkspaceId,
-    },
-    /// Toggle the focused window between tiled and floating modes.
-    ToggleFloating,
-    /// Spawn a shell command asynchronously.
-    Spawn {
-        /// Command string to execute via `/bin/sh -c`.
-        command: String,
-    },
-    /// Evaluate an arbitrary unsandboxed Rhai snippet against the running WM config/context.
+    /// Evaluate an unsandboxed Rhai snippet against the running WM (`shakectl dispatch`).
     Dispatch {
         /// Rhai source code to evaluate.
         code: String,
@@ -138,11 +113,28 @@ pub enum IpcRequest {
     Quit,
 }
 
+/// Physical or virtual display output discovered via `XRandR`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    /// Output name reported by `XRandR` (e.g. `"DP-1"`, `"HDMI-1"`, or `"default"`).
+    pub name: String,
+    /// Monitor bounding rectangle in root coordinates.
+    pub rect: Rect,
+    /// Whether this output is the primary monitor.
+    pub primary: bool,
+    /// Currently active workspace index on this monitor.
+    pub active_workspace: WorkspaceId,
+}
+
 /// Snapshot of window manager runtime state returned by [`IpcRequest::QueryState`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WmStateSnapshot {
     /// Active `ShakeWM` `SemVer` string.
     pub version: String,
+    /// Currently active monitor index.
+    pub active_monitor: usize,
+    /// Discovered `XRandR` monitors.
+    pub monitors: Vec<MonitorInfo>,
     /// Currently active workspace index.
     pub active_workspace: WorkspaceId,
     /// Total number of configured workspaces.
@@ -151,11 +143,13 @@ pub struct WmStateSnapshot {
     pub layout: LayoutKind,
     /// Currently focused window, if any.
     pub focused_window: Option<WindowId>,
+    /// Currently fullscreen window on the active workspace, if any.
+    pub fullscreen_window: Option<WindowId>,
     /// Managed window identifiers on the active workspace.
     pub managed_windows: Vec<WindowId>,
     /// Floating window identifiers on the active workspace.
     pub floating_windows: Vec<WindowId>,
-    /// Screen geometry in pixels.
+    /// Active monitor geometry in pixels.
     pub screen: Rect,
 }
 
@@ -287,8 +281,8 @@ mod tests {
 
     #[test]
     fn roundtrip_ipc_frame() -> Result<(), ProtocolError> {
-        let req = IpcRequest::SetLayout {
-            layout: LayoutKind::Dwindle,
+        let req = IpcRequest::Dispatch {
+            code: r#"layout("dwindle"); workspace(2)"#.to_owned(),
         };
         let mut buf = encode_frame(&req)?;
         let decoded: Option<IpcRequest> = try_decode_frame(&mut buf)?;

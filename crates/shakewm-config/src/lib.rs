@@ -346,6 +346,18 @@ fn register_dispatch_helpers(engine: &mut Engine, queue: &Arc<Mutex<Vec<String>>
         push_action(&q, "toggle-floating".to_owned());
     });
     let q = Arc::clone(queue);
+    engine.register_fn("toggle_fullscreen", move || {
+        push_action(&q, "toggle-fullscreen".to_owned());
+    });
+    let q = Arc::clone(queue);
+    engine.register_fn("focus_monitor", move |dir: &str| {
+        push_action(&q, format!("focus-monitor:{dir}"));
+    });
+    let q = Arc::clone(queue);
+    engine.register_fn("move_monitor", move |dir: &str| {
+        push_action(&q, format!("move-monitor:{dir}"));
+    });
+    let q = Arc::clone(queue);
     engine.register_fn("quit", move || {
         push_action(&q, "quit".to_owned());
     });
@@ -672,11 +684,14 @@ mod tests {
         "#;
         let loaded = load_from_str("main.rhai", script)?;
         let snapshot = WmStateSnapshot {
-            version: "0.3.0".to_owned(),
+            version: "0.4.0".to_owned(),
+            active_monitor: 0,
+            monitors: Vec::new(),
             active_workspace: 1,
             workspace_count: 9,
             layout: LayoutKind::MasterStack,
             focused_window: None,
+            fullscreen_window: None,
             managed_windows: vec![10, 20],
             floating_windows: Vec::new(),
             screen: Rect::new(0, 0, 1920, 1080),
