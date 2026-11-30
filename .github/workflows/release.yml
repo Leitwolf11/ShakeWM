@@ -10,6 +10,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -41,7 +45,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        run: rustup toolchain install stable && rustup default stable
 
       - name: Build release binaries
         run: cargo build --locked --release --bin shakewm --bin shakectl
@@ -67,7 +71,7 @@ jobs:
     needs: [build-binaries]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write # Publish release assets to GitHub Releases
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -79,7 +83,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           gh release create "$TAG" artifacts/* \
+            --repo "$REPO" \
             --title "ShakeWM $TAG" \
             --generate-notes
