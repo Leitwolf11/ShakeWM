@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+[package]
+name = "shakewm-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic, bump-allocated X11 tiling layout engine for ShakeWM"
+
+[lints]
+workspace = true
+
+[dependencies]
+bump-scope.workspace = true
+serde.workspace = true
+shakewm-protocol.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+insta.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "layout_bench"
+harness = false

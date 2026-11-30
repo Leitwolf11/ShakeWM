@@ -1,0 +1,261 @@
+// SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+// SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+//! Shared IPC protocol types and newline-delimited JSON framing for `ShakeWM` and `shakectl`.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Unique X11 window identifier.
+pub type WindowId = u32;
+
+/// Zero-based workspace index.
+pub type WorkspaceId = usize;
+
+/// Axis-aligned rectangle in X11 screen coordinates (pixels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rect {
+    /// Horizontal offset from the top-left corner of the root window.
+    pub x: i32,
+    /// Vertical offset from the top-left corner of the root window.
+    pub y: i32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+}
+
+impl Rect {
+    /// Creates a new rectangle.
+    pub const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Returns the right edge (`x + width`) saturating on overflow.
+    pub const fn right(self) -> i32 {
+        self.x.saturating_add(self.width.cast_signed())
+    }
+
+    /// Returns the bottom edge (`y + height`) saturating on overflow.
+    pub const fn bottom(self) -> i32 {
+        self.y.saturating_add(self.height.cast_signed())
+    }
+
+    /// Insets the rectangle uniformly on all four sides by `margin` pixels.
+    #[must_use]
+    pub const fn inset(self, margin: u32) -> Self {
+        let double = margin.saturating_mul(2);
+        let raw_w = self.width.saturating_sub(double);
+        let raw_h = self.height.saturating_sub(double);
+        let width = if raw_w < 1 { 1 } else { raw_w };
+        let height = if raw_h < 1 { 1 } else { raw_h };
+        Self {
+            x: self.x.saturating_add(margin.cast_signed()),
+            y: self.y.saturating_add(margin.cast_signed()),
+            width,
+            height,
+        }
+    }
+}
+
+/// Active window layout strategy.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", content = "name", rename_all = "kebab-case")]
+pub enum LayoutKind {
+    /// Classic master area on the left with a vertical stack on the right.
+    #[default]
+    MasterStack,
+    /// Recursive binary space partitioning alternating horizontal and vertical splits.
+    Dwindle,
+    /// Unconstrained floating windows.
+    Floating,
+    /// User-defined layout function evaluated in `main.rhai`.
+    Custom(String),
+}
+
+/// Focus navigation direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FocusDirection {
+    /// Focus the next managed window in stack order.
+    Next,
+    /// Focus the previous managed window in stack order.
+    Prev,
+}
+
+/// Request sent from `shakectl` to `shakewm` over the Unix domain socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "kebab-case")]
+pub enum IpcRequest {
+    /// Ping the daemon to verify liveness.
+    Ping,
+    /// Reload `$XDG_CONFIG_HOME/ShakeWM/main.rhai`.
+    Reload,
+    /// Switch the active workspace layout.
+    SetLayout {
+        /// Target layout to activate.
+        layout: LayoutKind,
+    },
+    /// Move focus to the next or previous window.
+    Focus {
+        /// Direction to move focus.
+        direction: FocusDirection,
+    },
+    /// Request the focused window to close gracefully.
+    CloseFocused,
+    /// Query a snapshot of the window manager state.
+    QueryState,
+    /// Gracefully terminate `ShakeWM`.
+    Quit,
+}
+
+/// Snapshot of window manager runtime state returned by [`IpcRequest::QueryState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmStateSnapshot {
+    /// Active `ShakeWM` `SemVer` string.
+    pub version: String,
+    /// Currently active workspace index.
+    pub active_workspace: WorkspaceId,
+    /// Currently active layout.
+    pub layout: LayoutKind,
+    /// Currently focused window, if any.
+    pub focused_window: Option<WindowId>,
+    /// Managed window identifiers on the active workspace.
+    pub managed_windows: Vec<WindowId>,
+    /// Screen geometry in pixels.
+    pub screen: Rect,
+}
+
+/// Response returned from `shakewm` to `shakectl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum IpcResponse {
+    /// Command succeeded with an optional human-readable message.
+    Ok {
+        /// Optional status message.
+        message: Option<String>,
+    },
+    /// State query succeeded.
+    State {
+        /// Runtime window manager state snapshot.
+        state: WmStateSnapshot,
+    },
+    /// Command failed with an error message.
+    Error {
+        /// Human-readable error explanation.
+        message: String,
+    },
+}
+
+/// Wire framing and serialization errors for IPC messages.
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    /// JSON serialization or deserialization failed.
+    #[error("IPC JSON codec error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Frame exceeded the maximum permitted payload size.
+    #[error("IPC frame too large: {size} bytes (max {max} bytes)")]
+    FrameTooLarge {
+        /// Observed frame size in bytes.
+        size: usize,
+        /// Configured maximum size in bytes.
+        max: usize,
+    },
+}
+
+/// Maximum allowed IPC message size (1 MiB).
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Encodes a serializable IPC message as a newline-terminated JSON frame.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::Json`] if serialization fails.
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// Extracts and decodes the first newline-delimited JSON frame from `buffer`.
+///
+/// Returns `Ok(None)` if no complete frame is available yet. Consumes the decoded frame
+/// bytes (including the trailing `\n`) from `buffer` on success.
+///
+/// # Errors
+///
+/// Returns [`ProtocolError::FrameTooLarge`] if `buffer` exceeds [`MAX_FRAME_BYTES`] without a
+/// delimiter, or [`ProtocolError::Json`] if the payload is malformed JSON.
+pub fn try_decode_frame<T: for<'de> Deserialize<'de>>(
+    buffer: &mut Vec<u8>,
+) -> Result<Option<T>, ProtocolError> {
+    let Some(newline_pos) = memchr::memchr(b'\n', buffer) else {
+        if buffer.len() > MAX_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge {
+                size: buffer.len(),
+                max: MAX_FRAME_BYTES,
+            });
+        }
+        return Ok(None);
+    };
+
+    if newline_pos > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            size: newline_pos,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+
+    let parsed = serde_json::from_slice(&buffer[..newline_pos])?;
+    buffer.drain(..=newline_pos);
+    Ok(Some(parsed))
+}
+
+/// Resolves the default Unix domain socket path for `ShakeWM`.
+///
+/// Uses `$XDG_RUNTIME_DIR/shakewm-<display>.sock`, falling back to `/tmp/shakewm-<display>.sock`.
+pub fn default_socket_path(display: Option<&str>) -> PathBuf {
+    let base =
+        std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+    let raw_display = display
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var("DISPLAY").ok())
+        .unwrap_or_else(|| "0".to_owned());
+    let sanitized: String = raw_display
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    base.join(format!("shakewm-{sanitized}.sock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_ipc_frame() -> Result<(), ProtocolError> {
+        let req = IpcRequest::SetLayout {
+            layout: LayoutKind::Dwindle,
+        };
+        let mut buf = encode_frame(&req)?;
+        let decoded: Option<IpcRequest> = try_decode_frame(&mut buf)?;
+        assert_eq!(decoded, Some(req));
+        assert_eq!(buf, Vec::<u8>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_frame_returns_none() -> Result<(), ProtocolError> {
+        let mut buf = b"{\"cmd\":\"ping\"}".to_vec();
+        let decoded: Option<IpcRequest> = try_decode_frame(&mut buf)?;
+        assert_eq!(decoded, None);
+        Ok(())
+    }
+}

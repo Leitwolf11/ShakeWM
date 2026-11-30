@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+[package]
+name = "shakewm-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Core X11 window manager runtime powered by x11rb, xkbcommon, calloop, and rustix"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+tracy = ["dep:tracy-client"]
+
+[dependencies]
+calloop.workspace = true
+rustc-hash.workspace = true
+rustix.workspace = true
+shakebar.workspace = true
+shakewm-config.workspace = true
+shakewm-layout.workspace = true
+shakewm-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracy-client = { workspace = true, optional = true }
+x11rb.workspace = true
+xkbcommon.workspace = true

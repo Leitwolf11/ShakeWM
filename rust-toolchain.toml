@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]

@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+---
+exclude_paths:
+  - "LICENSES/**"
+  - "crates/**/snapshots/**"
+  - "target/**"

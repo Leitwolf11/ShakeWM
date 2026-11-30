@@ -1,0 +1,100 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/shakewm-protocol",
+    "crates/shakewm-layout",
+    "crates/shakewm-config",
+    "crates/shakebar",
+    "crates/shakewm-core",
+    "crates/shakewm",
+    "crates/shakectl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "BSD-2-Clause OR ISC"
+repository = "https://github.com/Leitwolf11/ShakeWM"
+authors = ["ShakeWM's Contributors"]
+keywords = ["x11", "window-manager", "tiling", "rhai", "linux"]
+categories = ["gui", "os::unix-apis"]
+
+[workspace.dependencies]
+# Internal crates
+shakewm-protocol = { path = "crates/shakewm-protocol", version = "0.1.0" }
+shakewm-layout = { path = "crates/shakewm-layout", version = "0.1.0" }
+shakewm-config = { path = "crates/shakewm-config", version = "0.1.0" }
+shakebar = { path = "crates/shakebar", version = "0.1.0" }
+shakewm-core = { path = "crates/shakewm-core", version = "0.1.0" }
+
+# X11, input, event loop & OS
+x11rb = { version = "0.13", features = ["randr", "xkb", "shm", "render", "shape", "cursor", "resource_manager"] }
+xkbcommon = { version = "0.8", features = ["x11"] }
+calloop = "0.14"
+rustix = { version = "1.0", features = ["fs", "net", "process", "event", "time", "pipe"] }
+
+# Configuration, scripting & diagnostics
+rhai = { version = "1.21", features = ["sync", "serde", "metadata"] }
+ariadne = "0.5"
+notify = "8.0"
+
+# Serialization, CLI & errors
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+thiserror = "2.0"
+
+# Performance & data structures
+rustc-hash = "2.1"
+lasso = { version = "0.7", features = ["multi-threaded"] }
+memchr = "2.7"
+bump-scope = "0.17"
+
+# 2D rendering & typography (internal bar & titlebars)
+tiny-skia = "0.11"
+cosmic-text = "0.12"
+
+# Tracing & optional profiling
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracy-client = "0.18"
+tracing-tracy = "0.11"
+
+# Testing & benchmarking
+criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1.6"
+insta = { version = "1.42", features = ["json"] }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unsafe_code = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+# Strict restriction lints
+dbg_macro = "deny"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# Pragmatic allowances for workspace dependency trees
+multiple_crate_versions = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

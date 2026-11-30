@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+pkgname=shakewm
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A fast, scriptable X11 window manager written in Rust"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Leitwolf11/ShakeWM"
+license=('BSD-2-Clause OR ISC')
+depends=('libxkbcommon' 'libxkbcommon-x11' 'libxcb')
+makedepends=('cargo')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "ShakeWM-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "ShakeWM-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin shakewm --bin shakectl
+}
+
+package() {
+  cd "ShakeWM-${pkgver}"
+  install -Dm755 "target/release/shakewm" "${pkgdir}/usr/bin/shakewm"
+  install -Dm755 "target/release/shakectl" "${pkgdir}/usr/bin/shakectl"
+  install -Dm644 "LICENSES/BSD-2-Clause.txt" "${pkgdir}/usr/share/licenses/${pkgname}/BSD-2-Clause.txt"
+  install -Dm644 "LICENSES/ISC.txt" "${pkgdir}/usr/share/licenses/${pkgname}/ISC.txt"
+}

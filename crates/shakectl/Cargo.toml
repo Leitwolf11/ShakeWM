@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+[package]
+name = "shakectl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Unix domain socket CLI controller for ShakeWM"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+shakewm-protocol.workspace = true
+thiserror.workspace = true

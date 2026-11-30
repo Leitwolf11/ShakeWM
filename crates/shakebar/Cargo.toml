@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+[package]
+name = "shakebar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Software-rendered 2D status bar and reparenting titlebar renderer for ShakeWM"
+
+[lints]
+workspace = true
+
+[dependencies]
+cosmic-text.workspace = true
+shakewm-config.workspace = true
+tiny-skia.workspace = true

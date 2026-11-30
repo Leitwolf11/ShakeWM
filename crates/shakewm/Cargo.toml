@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+[package]
+name = "shakewm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "ShakeWM X11 window manager binary"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+tracy = ["shakewm-core/tracy", "dep:tracing-tracy"]
+
+[dependencies]
+clap.workspace = true
+shakewm-config.workspace = true
+shakewm-core.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-tracy = { workspace = true, optional = true }

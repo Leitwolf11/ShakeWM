@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+pkgname=shakewm
+version=0.1.0
+revision=1
+archs="x86_64 aarch64"
+build_style=cargo
+hostmakedepends="pkg-config"
+makedepends="libxkbcommon-devel libxcb-devel"
+short_desc="Fast, scriptable X11 window manager written in Rust"
+maintainer="ShakeWM's Contributors <leitwolf1112@gmail.com>"
+license="BSD-2-Clause OR ISC"
+homepage="https://github.com/Leitwolf11/ShakeWM"
+distfiles="https://github.com/Leitwolf11/ShakeWM/archive/refs/tags/v${version}.tar.gz"
+checksum=SKIP
+
+do_install() {
+	vbin target/${RUST_TARGET}/release/shakewm
+	vbin target/${RUST_TARGET}/release/shakectl
+	vlicense LICENSES/BSD-2-Clause.txt
+	vlicense LICENSES/ISC.txt
+}

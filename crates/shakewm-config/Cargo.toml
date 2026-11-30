@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
+# SPDX-License-Identifier: BSD-2-Clause OR ISC
+
+[package]
+name = "shakewm-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Unsandboxed Rhai configuration engine, ariadne diagnostics, and hot-reload watcher for ShakeWM"
+
+[lints]
+workspace = true
+
+[dependencies]
+ariadne.workspace = true
+lasso.workspace = true
+notify.workspace = true
+rhai.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+shakewm-layout.workspace = true
+shakewm-protocol.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
