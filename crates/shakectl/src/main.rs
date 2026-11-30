@@ -52,6 +52,23 @@ enum Command {
     },
     /// Close the currently focused window.
     Close,
+    /// Switch to a zero-based workspace index.
+    Workspace {
+        /// Target workspace index (0-based).
+        index: usize,
+    },
+    /// Move the focused window to a zero-based workspace index.
+    MoveToWorkspace {
+        /// Destination workspace index (0-based).
+        index: usize,
+    },
+    /// Toggle floating mode on the focused window.
+    ToggleFloating,
+    /// Spawn a shell command via `ShakeWM`.
+    Spawn {
+        /// Command string to execute.
+        command: String,
+    },
     /// Query window manager state.
     State,
     /// Terminate `shakewm`.
@@ -129,6 +146,10 @@ fn main() -> ExitCode {
             },
         },
         Command::Close => IpcRequest::CloseFocused,
+        Command::Workspace { index } => IpcRequest::SwitchWorkspace { workspace: index },
+        Command::MoveToWorkspace { index } => IpcRequest::MoveToWorkspace { workspace: index },
+        Command::ToggleFloating => IpcRequest::ToggleFloating,
+        Command::Spawn { command } => IpcRequest::Spawn { command },
         Command::State => IpcRequest::QueryState,
         Command::Quit => IpcRequest::Quit,
     };

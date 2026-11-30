@@ -26,6 +26,7 @@ fn layout_columns(windows, area, gap) {
 
 #{
     default_layout: #{ kind: "master-stack" },
+    workspaces: ["1", "2", "3", "4", "5", "6", "7", "8", "9"],
     outer_gap: 8,
     inner_gap: 8,
     master_ratio: 0.55,
@@ -51,7 +52,20 @@ fn layout_columns(windows, area, gap) {
         "Mod4+Return": "spawn:xterm",
         "Mod4+Shift+q": "close",
         "Mod4+Shift+r": "reload",
+        "Mod4+Shift+space": "toggle-floating",
         "Mod4+j": "focus:next",
         "Mod4+k": "focus:prev",
+        "Mod4+1": "workspace:0",
+        "Mod4+2": "workspace:1",
+        "Mod4+3": "workspace:2",
+        "Mod4+Shift+1": "move-workspace:0",
+        "Mod4+Shift+2": "move-workspace:1",
+        "Mod4+d": "layout:dwindle",
+        "Mod4+m": "layout:master-stack",
+        "Mod4+c": "layout:columns",
     },
+    rules: [
+        #{ class: "pavucontrol", floating: true },
+        #{ title: "Picture-in-Picture", floating: true },
+    ],
 }

@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "shakebar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cosmic-text",
  "shakewm-config",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "shakectl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "rustix",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "shakewm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "shakewm-config",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "shakewm-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ariadne",
  "insta",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "shakewm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calloop",
  "rustc-hash 2.1.3",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "shakewm-layout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bump-scope",
  "criterion",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "shakewm-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "memchr",
  "serde",

@@ -3,18 +3,23 @@
 
 //! Core X11 window manager runtime for `ShakeWM`.
 //!
-//! Coordinates the `calloop` event loop, `x11rb` X11 connection, `xkbcommon` keyboard state,
+//! Coordinates the `calloop` event loop, `x11rb` X11 connection, `xkbcommon` keyboard
+//! bindings, pointer move/resize drags, multi-workspace management, window rules,
 //! `rustix` Unix domain socket IPC server, `shakebar` 2D status bar rendering, and
 //! `shakewm-config` Rhai hot-reloading.
 
+pub mod keybinds;
+
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, Mode, PostAction};
-use rustc_hash::FxHashMap;
+use keybinds::{Action, KeybindTable};
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, accept_with,
     bind, listen, recv, send, socket_with,
@@ -24,14 +29,15 @@ use shakewm_config::{ConfigWatcher, LoadedConfig, default_config_path, load_from
 use shakewm_layout::{LayoutEngine, LayoutParams};
 use shakewm_protocol::{
     FocusDirection, IpcRequest, IpcResponse, LayoutKind, Rect, WindowId, WmStateSnapshot,
-    default_socket_path, encode_frame, try_decode_frame,
+    WorkspaceId, default_socket_path, encode_frame, try_decode_frame,
 };
 use thiserror::Error;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-    CreateWindowAux, EventMask, ImageFormat, InputFocus, PropMode, WindowClass,
+    AtomEnum, ButtonIndex, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt,
+    CreateGCAux, CreateWindowAux, EventMask, GrabMode, ImageFormat, InputFocus, ModMask, PropMode,
+    StackMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use xkbcommon::xkb;
@@ -73,10 +79,54 @@ pub struct WmOptions {
     pub socket_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragKind {
+    Move,
+    Resize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PointerDrag {
+    window: WindowId,
+    kind: DragKind,
+    start_root_x: i32,
+    start_root_y: i32,
+    start_rect: Rect,
+}
+
+#[derive(Debug)]
+struct WorkspaceState {
+    layout: LayoutKind,
+    windows: Vec<WindowId>,
+    floating: FxHashSet<WindowId>,
+    floating_rects: FxHashMap<WindowId, Rect>,
+    focused: Option<WindowId>,
+}
+
+impl WorkspaceState {
+    fn new(layout: LayoutKind) -> Self {
+        Self {
+            layout,
+            windows: Vec::new(),
+            floating: FxHashSet::default(),
+            floating_rects: FxHashMap::default(),
+            focused: None,
+        }
+    }
+
+    fn tiled_windows(&self) -> Vec<WindowId> {
+        self.windows
+            .iter()
+            .copied()
+            .filter(|w| !self.floating.contains(w))
+            .collect()
+    }
+}
+
 struct RuntimeState {
     conn: RustConnection,
     screen_num: usize,
-    _root: WindowId,
+    root: WindowId,
     screen_rect: Rect,
     bar_window: Option<WindowId>,
     bar_gc: Option<u32>,
@@ -85,16 +135,25 @@ struct RuntimeState {
     loaded: LoadedConfig,
     watcher: Option<ConfigWatcher>,
     layout_engine: LayoutEngine,
-    active_layout: LayoutKind,
-    active_workspace: usize,
-    windows: Vec<WindowId>,
+    workspaces: Vec<WorkspaceState>,
+    active_workspace: WorkspaceId,
     window_titles: FxHashMap<WindowId, String>,
-    focused: Option<WindowId>,
-    _xkb_state: xkb::State,
+    xkb_keymap: xkb::Keymap,
+    xkb_state: xkb::State,
+    keybinds: KeybindTable,
+    drag: Option<PointerDrag>,
     should_quit: bool,
 }
 
 impl RuntimeState {
+    fn current_ws(&self) -> &WorkspaceState {
+        &self.workspaces[self.active_workspace]
+    }
+
+    fn current_ws_mut(&mut self) -> &mut WorkspaceState {
+        &mut self.workspaces[self.active_workspace]
+    }
+
     fn work_area(&self) -> Rect {
         let bar_h = if self.loaded.config.bar.enabled {
             self.loaded.config.bar.height
@@ -113,45 +172,80 @@ impl RuntimeState {
         #[cfg(feature = "tracy")]
         let _span = tracy_client::span!("relayout");
 
+        let work_area = self.work_area();
         let params = LayoutParams {
-            work_area: self.work_area(),
+            work_area,
             outer_gap: self.loaded.config.outer_gap,
             inner_gap: self.loaded.config.inner_gap,
             master_ratio: self.loaded.config.master_ratio,
             master_count: self.loaded.config.master_count,
         };
-        let placements = self.layout_engine.arrange(
-            &self.active_layout,
-            &self.windows,
-            params,
-            Some(&self.loaded),
-        );
+
+        let ws = &self.workspaces[self.active_workspace];
+        let tiled = ws.tiled_windows();
+        let layout = ws.layout.clone();
+        let focused = ws.focused;
+        let floating_list: Vec<(WindowId, Rect)> = ws
+            .windows
+            .iter()
+            .copied()
+            .filter(|w| ws.floating.contains(w))
+            .map(|w| {
+                let rect = ws
+                    .floating_rects
+                    .get(&w)
+                    .copied()
+                    .unwrap_or_else(|| default_floating_rect(work_area));
+                (w, rect)
+            })
+            .collect();
+
+        let placements = self
+            .layout_engine
+            .arrange(&layout, &tiled, params, Some(&self.loaded));
 
         let border = self.loaded.config.decoration.border_width;
         for placement in placements {
-            let w = placement.rect.width.saturating_sub(border * 2).max(1);
-            let h = placement.rect.height.saturating_sub(border * 2).max(1);
-            let aux = ConfigureWindowAux::new()
-                .x(placement.rect.x)
-                .y(placement.rect.y)
-                .width(w)
-                .height(h)
-                .border_width(border);
-            let _ = self.conn.configure_window(placement.window, &aux);
+            self.apply_window_geometry(placement.window, placement.rect, border, focused);
+        }
 
-            let color = if self.focused == Some(placement.window) {
-                self.loaded.config.decoration.border_focused
-            } else {
-                self.loaded.config.decoration.border_unfocused
-            };
-            let _ = self.conn.change_window_attributes(
-                placement.window,
-                &ChangeWindowAttributesAux::new().border_pixel(color & 0x00FF_FFFF),
-            );
+        for (win, rect) in floating_list {
+            self.apply_window_geometry(win, rect, border, focused);
+            let _ = self
+                .conn
+                .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         }
 
         self.redraw_bar();
         let _ = self.conn.flush();
+    }
+
+    fn apply_window_geometry(
+        &self,
+        win: WindowId,
+        rect: Rect,
+        border: u32,
+        focused: Option<WindowId>,
+    ) {
+        let w = rect.width.saturating_sub(border * 2).max(1);
+        let h = rect.height.saturating_sub(border * 2).max(1);
+        let aux = ConfigureWindowAux::new()
+            .x(rect.x)
+            .y(rect.y)
+            .width(w)
+            .height(h)
+            .border_width(border);
+        let _ = self.conn.configure_window(win, &aux);
+
+        let color = if focused == Some(win) {
+            self.loaded.config.decoration.border_focused
+        } else {
+            self.loaded.config.decoration.border_unfocused
+        };
+        let _ = self.conn.change_window_attributes(
+            win,
+            &ChangeWindowAttributesAux::new().border_pixel(color & 0x00FF_FFFF),
+        );
     }
 
     fn redraw_bar(&mut self) {
@@ -164,19 +258,27 @@ impl RuntimeState {
         }
         let _ = self.conn.map_window(bar_win);
 
-        let layout_label = match &self.active_layout {
+        let ws = &self.workspaces[self.active_workspace];
+        let layout_label = match &ws.layout {
             LayoutKind::MasterStack => "[M-S]",
             LayoutKind::Dwindle => "[DWN]",
             LayoutKind::Floating => "[FLT]",
             LayoutKind::Custom(name) => name.as_str(),
         };
-        let focused_title = self
+        let focused_title = ws
             .focused
             .and_then(|w| self.window_titles.get(&w))
             .map_or("ShakeWM", String::as_str);
 
+        let ws_labels: Vec<&str> = self
+            .loaded
+            .config
+            .workspaces
+            .iter()
+            .map(String::as_str)
+            .collect();
         let content = BarContent {
-            workspaces: &["1", "2", "3", "4", "5"],
+            workspaces: &ws_labels,
             active_workspace: self.active_workspace,
             layout_name: layout_label,
             focused_title,
@@ -208,7 +310,7 @@ impl RuntimeState {
     }
 
     fn focus_window(&mut self, win: WindowId) {
-        self.focused = Some(win);
+        self.current_ws_mut().focused = Some(win);
         let _ = self
             .conn
             .set_input_focus(InputFocus::POINTER_ROOT, win, x11rb::CURRENT_TIME);
@@ -216,27 +318,120 @@ impl RuntimeState {
     }
 
     fn cycle_focus(&mut self, dir: FocusDirection) {
-        if self.windows.is_empty() {
+        let ws = self.current_ws();
+        if ws.windows.is_empty() {
             return;
         }
-        let next_idx = match self
+        let next_idx = ws
             .focused
-            .and_then(|f| self.windows.iter().position(|&w| w == f))
-        {
-            Some(idx) => match dir {
-                FocusDirection::Next => (idx + 1) % self.windows.len(),
-                FocusDirection::Prev => (idx + self.windows.len() - 1) % self.windows.len(),
-            },
-            None => 0,
-        };
-        let target = self.windows[next_idx];
+            .and_then(|f| ws.windows.iter().position(|&w| w == f))
+            .map_or(0, |idx| match dir {
+                FocusDirection::Next => (idx + 1) % ws.windows.len(),
+                FocusDirection::Prev => (idx + ws.windows.len() - 1) % ws.windows.len(),
+            });
+        let target = ws.windows[next_idx];
         self.focus_window(target);
+    }
+
+    fn switch_workspace(&mut self, target: WorkspaceId) {
+        if target >= self.workspaces.len() || target == self.active_workspace {
+            return;
+        }
+        for &win in &self.workspaces[self.active_workspace].windows {
+            let _ = self.conn.unmap_window(win);
+        }
+        self.active_workspace = target;
+        for &win in &self.workspaces[self.active_workspace].windows {
+            let _ = self.conn.map_window(win);
+        }
+        if let Some(focused) = self.workspaces[self.active_workspace].focused {
+            let _ =
+                self.conn
+                    .set_input_focus(InputFocus::POINTER_ROOT, focused, x11rb::CURRENT_TIME);
+        }
+        self.relayout();
+    }
+
+    fn move_focused_to_workspace(&mut self, target: WorkspaceId) {
+        if target >= self.workspaces.len() || target == self.active_workspace {
+            return;
+        }
+        let Some(win) = self.current_ws().focused else {
+            return;
+        };
+        let was_floating = self.current_ws_mut().floating.remove(&win);
+        let saved_rect = self.current_ws_mut().floating_rects.remove(&win);
+        if let Some(pos) = self.current_ws().windows.iter().position(|&w| w == win) {
+            self.current_ws_mut().windows.remove(pos);
+        }
+        self.current_ws_mut().focused = self.current_ws().windows.last().copied();
+        let _ = self.conn.unmap_window(win);
+
+        let dst = &mut self.workspaces[target];
+        if !dst.windows.contains(&win) {
+            dst.windows.push(win);
+        }
+        if was_floating {
+            dst.floating.insert(win);
+            if let Some(rect) = saved_rect {
+                dst.floating_rects.insert(win, rect);
+            }
+        }
+        dst.focused = Some(win);
+        self.relayout();
+    }
+
+    fn toggle_floating(&mut self) {
+        let work_area = self.work_area();
+        let ws = self.current_ws_mut();
+        let Some(win) = ws.focused else {
+            return;
+        };
+        if !ws.floating.remove(&win) {
+            ws.floating.insert(win);
+            ws.floating_rects
+                .entry(win)
+                .or_insert_with(|| default_floating_rect(work_area));
+        }
+        self.relayout();
+    }
+
+    fn dispatch_action(&mut self, action: Action) {
+        match action {
+            Action::Spawn(cmd) => spawn_command(&cmd),
+            Action::Close => {
+                if let Some(win) = self.current_ws().focused {
+                    let _ = self.conn.destroy_window(win);
+                    let _ = self.conn.flush();
+                }
+            }
+            Action::Reload => {
+                let _ = self.reload_config();
+            }
+            Action::Focus(dir) => self.cycle_focus(dir),
+            Action::SwitchWorkspace(ws) => self.switch_workspace(ws),
+            Action::MoveToWorkspace(ws) => self.move_focused_to_workspace(ws),
+            Action::SetLayout(layout) => {
+                self.current_ws_mut().layout = layout;
+                self.relayout();
+            }
+            Action::ToggleFloating => self.toggle_floating(),
+            Action::Quit => self.should_quit = true,
+        }
     }
 
     fn reload_config(&mut self) -> Result<(), String> {
         match load_from_path(&self.config_path) {
             Ok(loaded) => {
-                self.active_layout = loaded.config.default_layout.clone();
+                let target_ws_count = loaded.config.workspaces.len().max(1);
+                while self.workspaces.len() < target_ws_count {
+                    self.workspaces
+                        .push(WorkspaceState::new(loaded.config.default_layout.clone()));
+                }
+                self.keybinds = KeybindTable::from_config(&loaded.config.keybinds);
+                self.keybinds
+                    .grab_all(&self.conn, self.root, &self.xkb_keymap);
+                self.current_ws_mut().layout = loaded.config.default_layout.clone();
                 self.loaded = loaded;
                 tracing::info!(path = %self.config_path.display(), "reloaded main.rhai");
                 self.relayout();
@@ -250,31 +445,172 @@ impl RuntimeState {
         }
     }
 
-    fn remove_window(&mut self, win: WindowId) {
-        if let Some(pos) = self.windows.iter().position(|&w| w == win) {
-            self.windows.remove(pos);
-            self.window_titles.remove(&win);
-            if self.focused == Some(win) {
-                self.focused = self.windows.last().copied();
+    fn manage_window(&mut self, win: WindowId) {
+        let title = read_string_property(&self.conn, win, AtomEnum::WM_NAME);
+        let class = read_string_property(&self.conn, win, AtomEnum::WM_CLASS);
+        if !title.is_empty() {
+            self.window_titles.insert(win, title.clone());
+        }
+
+        let mut target_ws = self.active_workspace;
+        let mut should_float = false;
+        for rule in &self.loaded.config.rules {
+            if rule.matches(&class, &title) {
+                if let Some(ws_idx) = rule.workspace
+                    && ws_idx < self.workspaces.len()
+                {
+                    target_ws = ws_idx;
+                }
+                if let Some(f) = rule.floating {
+                    should_float = f;
+                }
             }
+        }
+
+        let _ = self.conn.change_window_attributes(
+            win,
+            &ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::ENTER_WINDOW | EventMask::PROPERTY_CHANGE),
+        );
+
+        let work_area = self.work_area();
+        let ws = &mut self.workspaces[target_ws];
+        if !ws.windows.contains(&win) {
+            ws.windows.push(win);
+        }
+        if should_float {
+            ws.floating.insert(win);
+            ws.floating_rects
+                .entry(win)
+                .or_insert_with(|| default_floating_rect(work_area));
+        }
+
+        if target_ws == self.active_workspace {
+            let _ = self.conn.map_window(win);
+            self.focus_window(win);
+        } else {
+            self.workspaces[target_ws].focused = Some(win);
+            self.redraw_bar();
+            let _ = self.conn.flush();
+        }
+    }
+
+    fn remove_window(&mut self, win: WindowId) {
+        let mut changed_active = false;
+        for (idx, ws) in self.workspaces.iter_mut().enumerate() {
+            if let Some(pos) = ws.windows.iter().position(|&w| w == win) {
+                ws.windows.remove(pos);
+                ws.floating.remove(&win);
+                ws.floating_rects.remove(&win);
+                if ws.focused == Some(win) {
+                    ws.focused = ws.windows.last().copied();
+                }
+                if idx == self.active_workspace {
+                    changed_active = true;
+                }
+            }
+        }
+        self.window_titles.remove(&win);
+        if changed_active {
             self.relayout();
         }
+    }
+
+    fn start_pointer_drag(&mut self, win: WindowId, button: u8, root_x: i16, root_y: i16) {
+        if !self.current_ws().windows.contains(&win) {
+            return;
+        }
+        let kind = match button {
+            1 => DragKind::Move,
+            3 => DragKind::Resize,
+            _ => return,
+        };
+        let start_rect = self
+            .conn
+            .get_geometry(win)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map_or_else(
+                || default_floating_rect(self.work_area()),
+                |g| {
+                    Rect::new(
+                        i32::from(g.x),
+                        i32::from(g.y),
+                        u32::from(g.width),
+                        u32::from(g.height),
+                    )
+                },
+            );
+
+        self.current_ws_mut().floating.insert(win);
+        self.current_ws_mut().floating_rects.insert(win, start_rect);
+        self.drag = Some(PointerDrag {
+            window: win,
+            kind,
+            start_root_x: i32::from(root_x),
+            start_root_y: i32::from(root_y),
+            start_rect,
+        });
+        let _ = self.conn.grab_pointer(
+            false,
+            self.root,
+            EventMask::POINTER_MOTION | EventMask::BUTTON_RELEASE,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            x11rb::NONE,
+            x11rb::NONE,
+            x11rb::CURRENT_TIME,
+        );
+        self.focus_window(win);
+    }
+
+    fn update_pointer_drag(&mut self, root_x: i16, root_y: i16) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let dx = i32::from(root_x) - drag.start_root_x;
+        let dy = i32::from(root_y) - drag.start_root_y;
+        let new_rect = match drag.kind {
+            DragKind::Move => Rect::new(
+                drag.start_rect.x.saturating_add(dx),
+                drag.start_rect.y.saturating_add(dy),
+                drag.start_rect.width,
+                drag.start_rect.height,
+            ),
+            DragKind::Resize => {
+                let w = drag
+                    .start_rect
+                    .width
+                    .cast_signed()
+                    .saturating_add(dx)
+                    .max(64);
+                let h = drag
+                    .start_rect
+                    .height
+                    .cast_signed()
+                    .saturating_add(dy)
+                    .max(48);
+                Rect::new(
+                    drag.start_rect.x,
+                    drag.start_rect.y,
+                    w.cast_unsigned(),
+                    h.cast_unsigned(),
+                )
+            }
+        };
+        self.current_ws_mut()
+            .floating_rects
+            .insert(drag.window, new_rect);
+        let border = self.loaded.config.decoration.border_width;
+        let focused = self.current_ws().focused;
+        self.apply_window_geometry(drag.window, new_rect, border, focused);
+        let _ = self.conn.flush();
     }
 
     fn handle_x11_events(&mut self) {
         while let Ok(Some(event)) = self.conn.poll_for_event() {
             match event {
-                Event::MapRequest(ev) => {
-                    let _ = self.conn.map_window(ev.window);
-                    let _ = self.conn.change_window_attributes(
-                        ev.window,
-                        &ChangeWindowAttributesAux::new().event_mask(EventMask::ENTER_WINDOW),
-                    );
-                    if !self.windows.contains(&ev.window) {
-                        self.windows.push(ev.window);
-                    }
-                    self.focus_window(ev.window);
-                }
+                Event::MapRequest(ev) => self.manage_window(ev.window),
                 Event::ConfigureRequest(ev) => {
                     let aux = ConfigureWindowAux::new()
                         .x(i32::from(ev.x))
@@ -285,15 +621,38 @@ impl RuntimeState {
                     let _ = self.conn.configure_window(ev.window, &aux);
                     let _ = self.conn.flush();
                 }
-                Event::UnmapNotify(ev) => {
+                Event::UnmapNotify(ev) if !self.is_hidden_workspace_window(ev.window) => {
                     self.remove_window(ev.window);
                 }
-                Event::DestroyNotify(ev) => {
-                    self.remove_window(ev.window);
+                Event::DestroyNotify(ev) => self.remove_window(ev.window),
+                Event::EnterNotify(ev) if self.current_ws().windows.contains(&ev.event) => {
+                    self.focus_window(ev.event);
                 }
-                Event::EnterNotify(ev) => {
-                    if self.windows.contains(&ev.event) {
-                        self.focus_window(ev.event);
+                Event::KeyPress(ev) => {
+                    let sym = self
+                        .xkb_state
+                        .key_get_one_sym(xkb::Keycode::new(u32::from(ev.detail)));
+                    if let Some(action) = self.keybinds.lookup(ev.state, sym).cloned() {
+                        self.dispatch_action(action);
+                    }
+                }
+                Event::ButtonPress(ev) if ev.child != x11rb::NONE => {
+                    self.start_pointer_drag(ev.child, ev.detail, ev.root_x, ev.root_y);
+                }
+                Event::MotionNotify(ev) if self.drag.is_some() => {
+                    self.update_pointer_drag(ev.root_x, ev.root_y);
+                }
+                Event::ButtonRelease(_) if self.drag.is_some() => {
+                    self.drag = None;
+                    let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+                    let _ = self.conn.flush();
+                }
+                Event::PropertyNotify(ev) if ev.atom == u32::from(AtomEnum::WM_NAME) => {
+                    let title = read_string_property(&self.conn, ev.window, AtomEnum::WM_NAME);
+                    if !title.is_empty() {
+                        self.window_titles.insert(ev.window, title);
+                        self.redraw_bar();
+                        let _ = self.conn.flush();
                     }
                 }
                 Event::Expose(ev) if Some(ev.window) == self.bar_window => {
@@ -303,6 +662,13 @@ impl RuntimeState {
                 _ => {}
             }
         }
+    }
+
+    fn is_hidden_workspace_window(&self, win: WindowId) -> bool {
+        self.workspaces
+            .iter()
+            .enumerate()
+            .any(|(idx, ws)| idx != self.active_workspace && ws.windows.contains(&win))
     }
 
     fn handle_ipc(&mut self, request: IpcRequest) -> IpcResponse {
@@ -317,33 +683,76 @@ impl RuntimeState {
                 Err(message) => IpcResponse::Error { message },
             },
             IpcRequest::SetLayout { layout } => {
-                self.active_layout = layout;
-                self.relayout();
+                self.dispatch_action(Action::SetLayout(layout));
                 IpcResponse::Ok {
                     message: Some("layout updated".to_owned()),
                 }
             }
             IpcRequest::Focus { direction } => {
-                self.cycle_focus(direction);
+                self.dispatch_action(Action::Focus(direction));
                 IpcResponse::Ok { message: None }
             }
             IpcRequest::CloseFocused => {
-                if let Some(win) = self.focused {
-                    let _ = self.conn.destroy_window(win);
-                    let _ = self.conn.flush();
-                }
+                self.dispatch_action(Action::Close);
                 IpcResponse::Ok { message: None }
             }
-            IpcRequest::QueryState => IpcResponse::State {
-                state: WmStateSnapshot {
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                    active_workspace: self.active_workspace,
-                    layout: self.active_layout.clone(),
-                    focused_window: self.focused,
-                    managed_windows: self.windows.clone(),
-                    screen: self.screen_rect,
-                },
-            },
+            IpcRequest::SwitchWorkspace { workspace } => {
+                if workspace >= self.workspaces.len() {
+                    return IpcResponse::Error {
+                        message: format!(
+                            "workspace {workspace} out of range (0..{})",
+                            self.workspaces.len()
+                        ),
+                    };
+                }
+                self.switch_workspace(workspace);
+                IpcResponse::Ok {
+                    message: Some(format!("switched to workspace {workspace}")),
+                }
+            }
+            IpcRequest::MoveToWorkspace { workspace } => {
+                if workspace >= self.workspaces.len() {
+                    return IpcResponse::Error {
+                        message: format!(
+                            "workspace {workspace} out of range (0..{})",
+                            self.workspaces.len()
+                        ),
+                    };
+                }
+                self.move_focused_to_workspace(workspace);
+                IpcResponse::Ok {
+                    message: Some(format!("moved focused window to workspace {workspace}")),
+                }
+            }
+            IpcRequest::ToggleFloating => {
+                self.toggle_floating();
+                IpcResponse::Ok {
+                    message: Some("toggled floating".to_owned()),
+                }
+            }
+            IpcRequest::Spawn { command } => {
+                spawn_command(&command);
+                IpcResponse::Ok {
+                    message: Some(format!("spawned `{command}`")),
+                }
+            }
+            IpcRequest::QueryState => {
+                let ws = self.current_ws();
+                let mut floating: Vec<WindowId> = ws.floating.iter().copied().collect();
+                floating.sort_unstable();
+                IpcResponse::State {
+                    state: WmStateSnapshot {
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                        active_workspace: self.active_workspace,
+                        workspace_count: self.workspaces.len(),
+                        layout: ws.layout.clone(),
+                        focused_window: ws.focused,
+                        managed_windows: ws.windows.clone(),
+                        floating_windows: floating,
+                        screen: self.screen_rect,
+                    },
+                }
+            }
             IpcRequest::Quit => {
                 self.should_quit = true;
                 IpcResponse::Ok {
@@ -365,7 +774,7 @@ impl ShakeWm {
         Self { options }
     }
 
-    /// Connects to X11, initializes the IPC Unix socket and `shakebar`, and runs the
+    /// Connects to X11, initializes keybinds, IPC Unix socket, and `shakebar`, and runs the
     /// `calloop` event loop until [`IpcRequest::Quit`] or termination.
     ///
     /// # Errors
@@ -373,41 +782,18 @@ impl ShakeWm {
     /// Returns [`WmError`] if X11 connection, WM selection, `xkbcommon`, IPC socket creation,
     /// or event loop execution fails.
     pub fn run(self) -> Result<(), WmError> {
-        let (conn, screen_num) = RustConnection::connect(self.options.display.as_deref())?;
-        let screen = &conn.setup().roots[screen_num];
-        let root = screen.root;
-        let screen_rect = Rect::new(
-            0,
-            0,
-            u32::from(screen.width_in_pixels),
-            u32::from(screen.height_in_pixels),
-        );
-
-        // Become the active window manager on the root window.
-        let mask = EventMask::SUBSTRUCTURE_REDIRECT
-            | EventMask::SUBSTRUCTURE_NOTIFY
-            | EventMask::STRUCTURE_NOTIFY
-            | EventMask::PROPERTY_CHANGE;
-        conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask))?
-            .check()?;
-
-        // Advertise WM name on root (_NET_WM_NAME / WM_NAME basic property).
-        let _ = conn.change_property(
-            PropMode::REPLACE,
-            root,
-            AtomEnum::WM_NAME,
-            AtomEnum::STRING,
-            8,
-            7,
-            b"ShakeWM",
-        );
+        let (conn, screen_num, root, screen_rect) =
+            connect_and_claim_root(self.options.display.as_deref())?;
 
         let config_path = self.options.config_path.unwrap_or_else(default_config_path);
         let loaded = load_initial_config(&config_path);
         let watcher = start_watcher(&config_path);
-        let xkb_state = init_xkb()?;
+        let (xkb_keymap, xkb_state) = init_xkb()?;
 
-        // Create built-in shakebar window.
+        let keybinds = KeybindTable::from_config(&loaded.config.keybinds);
+        keybinds.grab_all(&conn, root, &xkb_keymap);
+        grab_pointer_buttons(&conn, root);
+
         let (bar_window, bar_gc) = create_bar_window(
             &conn,
             screen_num,
@@ -416,7 +802,6 @@ impl ShakeWm {
             loaded.config.bar.height,
         )?;
 
-        // Bind IPC Unix socket via rustix.
         let socket_path = self
             .options
             .socket_path
@@ -424,11 +809,15 @@ impl ShakeWm {
         let listener = bind_ipc_socket(&socket_path)?;
         tracing::info!(socket = %socket_path.display(), "ShakeWM IPC listening");
 
-        let active_layout = loaded.config.default_layout.clone();
+        let ws_count = loaded.config.workspaces.len().max(1);
+        let workspaces = (0..ws_count)
+            .map(|_| WorkspaceState::new(loaded.config.default_layout.clone()))
+            .collect();
+
         let mut state = RuntimeState {
             conn,
             screen_num,
-            _root: root,
+            root,
             screen_rect,
             bar_window: Some(bar_window),
             bar_gc: Some(bar_gc),
@@ -437,12 +826,13 @@ impl ShakeWm {
             loaded,
             watcher,
             layout_engine: LayoutEngine::new(),
-            active_layout,
+            workspaces,
             active_workspace: 0,
-            windows: Vec::new(),
             window_titles: FxHashMap::default(),
-            focused: None,
-            _xkb_state: xkb_state,
+            xkb_keymap,
+            xkb_state,
+            keybinds,
+            drag: None,
             should_quit: false,
         };
         state.relayout();
@@ -450,7 +840,6 @@ impl ShakeWm {
         let mut event_loop: EventLoop<'_, RuntimeState> = EventLoop::try_new()?;
         let handle = event_loop.handle();
 
-        // Register Unix IPC listener fd in calloop.
         handle
             .insert_source(
                 Generic::new(listener, Interest::READ, Mode::Level),
@@ -461,7 +850,6 @@ impl ShakeWm {
             )
             .map_err(|e| e.error)?;
 
-        // Periodic lightweight poll for X11 events & config hot-reload watcher.
         handle
             .insert_source(
                 Timer::from_duration(Duration::from_millis(16)),
@@ -492,6 +880,89 @@ impl ShakeWm {
     }
 }
 
+fn default_floating_rect(work_area: Rect) -> Rect {
+    let w = (work_area.width * 2 / 3).max(120);
+    let h = (work_area.height * 2 / 3).max(90);
+    let x = work_area
+        .x
+        .saturating_add(((work_area.width.saturating_sub(w)) / 2).cast_signed());
+    let y = work_area
+        .y
+        .saturating_add(((work_area.height.saturating_sub(h)) / 2).cast_signed());
+    Rect::new(x, y, w, h)
+}
+
+fn spawn_command(command: &str) {
+    let result = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Err(err) = result {
+        tracing::error!(command, error = %err, "failed to spawn command");
+    }
+}
+
+fn connect_and_claim_root(
+    display: Option<&str>,
+) -> Result<(RustConnection, usize, WindowId, Rect), WmError> {
+    let (conn, screen_num) = RustConnection::connect(display)?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let screen_rect = Rect::new(
+        0,
+        0,
+        u32::from(screen.width_in_pixels),
+        u32::from(screen.height_in_pixels),
+    );
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT
+        | EventMask::SUBSTRUCTURE_NOTIFY
+        | EventMask::STRUCTURE_NOTIFY
+        | EventMask::PROPERTY_CHANGE;
+    conn.change_window_attributes(root, &ChangeWindowAttributesAux::new().event_mask(mask))?
+        .check()?;
+    let _ = conn.change_property(
+        PropMode::REPLACE,
+        root,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        8,
+        7,
+        b"ShakeWM",
+    );
+    Ok((conn, screen_num, root, screen_rect))
+}
+
+fn read_string_property(conn: &RustConnection, win: WindowId, atom: AtomEnum) -> String {
+    conn.get_property(false, win, atom, AtomEnum::STRING, 0, 256)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map_or_default(|reply| {
+            String::from_utf8_lossy(&reply.value)
+                .replace('\0', " ")
+                .trim()
+                .to_owned()
+        })
+}
+
+fn grab_pointer_buttons(conn: &RustConnection, root: WindowId) {
+    for button in [ButtonIndex::M1, ButtonIndex::M3] {
+        let _ = conn.grab_button(
+            false,
+            root,
+            EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            x11rb::NONE,
+            x11rb::NONE,
+            button,
+            ModMask::M4,
+        );
+    }
+}
+
 fn load_initial_config(config_path: &Path) -> LoadedConfig {
     if config_path.exists() {
         match load_from_path(config_path) {
@@ -517,12 +988,13 @@ fn start_watcher(config_path: &Path) -> Option<ConfigWatcher> {
     }
 }
 
-fn init_xkb() -> Result<xkb::State, WmError> {
+fn init_xkb() -> Result<(xkb::Keymap, xkb::State), WmError> {
     let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     let keymap =
         xkb::Keymap::new_from_names(&xkb_ctx, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
             .ok_or(WmError::XkbInit)?;
-    Ok(xkb::State::new(&keymap))
+    let state = xkb::State::new(&keymap);
+    Ok((keymap, state))
 }
 
 fn create_bar_window(
@@ -558,7 +1030,7 @@ fn create_bar_window(
     Ok((win, gc))
 }
 
-fn bind_ipc_socket(path: &PathBuf) -> Result<OwnedFd, WmError> {
+fn bind_ipc_socket(path: &Path) -> Result<OwnedFd, WmError> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }

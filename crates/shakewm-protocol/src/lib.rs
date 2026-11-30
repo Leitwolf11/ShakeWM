@@ -110,6 +110,23 @@ pub enum IpcRequest {
     },
     /// Request the focused window to close gracefully.
     CloseFocused,
+    /// Switch to the zero-based workspace index.
+    SwitchWorkspace {
+        /// Target workspace index.
+        workspace: WorkspaceId,
+    },
+    /// Move the focused window to the zero-based workspace index.
+    MoveToWorkspace {
+        /// Destination workspace index.
+        workspace: WorkspaceId,
+    },
+    /// Toggle the focused window between tiled and floating modes.
+    ToggleFloating,
+    /// Spawn a shell command asynchronously.
+    Spawn {
+        /// Command string to execute via `/bin/sh -c`.
+        command: String,
+    },
     /// Query a snapshot of the window manager state.
     QueryState,
     /// Gracefully terminate `ShakeWM`.
@@ -123,12 +140,16 @@ pub struct WmStateSnapshot {
     pub version: String,
     /// Currently active workspace index.
     pub active_workspace: WorkspaceId,
+    /// Total number of configured workspaces.
+    pub workspace_count: usize,
     /// Currently active layout.
     pub layout: LayoutKind,
     /// Currently focused window, if any.
     pub focused_window: Option<WindowId>,
     /// Managed window identifiers on the active workspace.
     pub managed_windows: Vec<WindowId>,
+    /// Floating window identifiers on the active workspace.
+    pub floating_windows: Vec<WindowId>,
     /// Screen geometry in pixels.
     pub screen: Rect,
 }

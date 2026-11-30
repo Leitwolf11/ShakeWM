@@ -18,7 +18,7 @@ use rhai::{AST, Dynamic, Engine, EvalAltResult, Map, Position, Scope};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use shakewm_layout::{CustomLayoutProvider, LayoutParams, Placement};
-use shakewm_protocol::{LayoutKind, Rect, WindowId};
+use shakewm_protocol::{LayoutKind, Rect, WindowId, WorkspaceId};
 use thiserror::Error;
 
 /// Configuration for the built-in status bar (`shakebar`).
@@ -86,12 +86,45 @@ impl Default for DecorationConfig {
     }
 }
 
+/// Declarative matching rule applied when a new X11 window is mapped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WindowRule {
+    /// Optional substring matched against `WM_CLASS` (case-insensitive).
+    pub class: Option<String>,
+    /// Optional substring matched against `WM_NAME` / title (case-insensitive).
+    pub title: Option<String>,
+    /// Optional zero-based workspace index to place matching windows on.
+    pub workspace: Option<WorkspaceId>,
+    /// If `Some(true)`, open matching windows in floating mode.
+    pub floating: Option<bool>,
+}
+
+impl WindowRule {
+    /// Returns `true` if this rule matches the given window `class` and `title`.
+    pub fn matches(&self, class: &str, title: &str) -> bool {
+        let class_ok = self.class.as_ref().is_none_or(|needle| {
+            class
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        });
+        let title_ok = self.title.as_ref().is_none_or(|needle| {
+            title
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        });
+        class_ok && title_ok && (self.class.is_some() || self.title.is_some())
+    }
+}
+
 /// Complete runtime configuration for `ShakeWM`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShakeConfig {
     /// Default layout strategy for workspaces.
     pub default_layout: LayoutKind,
+    /// Labels for configured workspaces (determines workspace count; minimum 1).
+    pub workspaces: Vec<String>,
     /// Outer gap in pixels.
     pub outer_gap: u32,
     /// Inner gap in pixels.
@@ -106,6 +139,8 @@ pub struct ShakeConfig {
     pub decoration: DecorationConfig,
     /// Keybindings mapping combo strings (e.g. `"Mod4+Return"`) to actions.
     pub keybinds: FxHashMap<String, String>,
+    /// Window placement and floating rules evaluated on map.
+    pub rules: Vec<WindowRule>,
 }
 
 impl Default for ShakeConfig {
@@ -114,10 +149,19 @@ impl Default for ShakeConfig {
         keybinds.insert("Mod4+Return".to_owned(), "spawn:xterm".to_owned());
         keybinds.insert("Mod4+Shift+q".to_owned(), "close".to_owned());
         keybinds.insert("Mod4+Shift+r".to_owned(), "reload".to_owned());
+        keybinds.insert("Mod4+Shift+space".to_owned(), "toggle-floating".to_owned());
         keybinds.insert("Mod4+j".to_owned(), "focus:next".to_owned());
         keybinds.insert("Mod4+k".to_owned(), "focus:prev".to_owned());
+        for idx in 1..=9 {
+            keybinds.insert(format!("Mod4+{idx}"), format!("workspace:{}", idx - 1));
+            keybinds.insert(
+                format!("Mod4+Shift+{idx}"),
+                format!("move-workspace:{}", idx - 1),
+            );
+        }
         Self {
             default_layout: LayoutKind::MasterStack,
+            workspaces: (1..=9).map(|n| n.to_string()).collect(),
             outer_gap: 8,
             inner_gap: 8,
             master_ratio: 0.55,
@@ -125,6 +169,7 @@ impl Default for ShakeConfig {
             bar: BarConfig::default(),
             decoration: DecorationConfig::default(),
             keybinds,
+            rules: Vec::new(),
         }
     }
 }
@@ -469,5 +514,17 @@ mod tests {
             assert!(rendered.contains("ShakeWM Rhai configuration error"));
             assert!(rendered.contains("main.rhai"));
         }
+    }
+
+    #[test]
+    fn window_rule_matching_is_case_insensitive() {
+        let rule = WindowRule {
+            class: Some("pavucontrol".to_owned()),
+            title: None,
+            workspace: Some(3),
+            floating: Some(true),
+        };
+        assert!(rule.matches("Pavucontrol", "Volume Control"));
+        assert!(!rule.matches("Firefox", "Volume Control"));
     }
 }
