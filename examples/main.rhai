@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: BSD-2-Clause OR ISC
 
 // Example ShakeWM configuration ($XDG_CONFIG_HOME/ShakeWM/main.rhai)
-// Rhai runs unsandboxed; custom layouts are defined as `fn layout_<name>(windows, area, gap)`.
+// Rhai runs unsandboxed; custom layouts are defined as `fn layout_<name>(windows, area, gap)`,
+// and optional right-side bar text is produced by `fn bar_status(state)`.
+
+fn bar_status(state) {
+    "WS " + (state.active_workspace + 1) + "/" + state.workspace_count + " | " + state.window_count + " win"
+}
 
 fn layout_columns(windows, area, gap) {
     let n = windows.len();

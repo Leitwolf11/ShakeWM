@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ShakeWM's Contributors
 // SPDX-License-Identifier: BSD-2-Clause OR ISC
 
-//! Shared IPC protocol types and newline-delimited JSON framing for `ShakeWM` and `shakectl`.
+//! Shared IPC protocol types and length-prefixed `MessagePack` framing for `ShakeWM` and `shakectl`.
 
 use std::path::PathBuf;
 
@@ -127,6 +127,11 @@ pub enum IpcRequest {
         /// Command string to execute via `/bin/sh -c`.
         command: String,
     },
+    /// Evaluate an arbitrary unsandboxed Rhai snippet against the running WM config/context.
+    Dispatch {
+        /// Rhai source code to evaluate.
+        code: String,
+    },
     /// Query a snapshot of the window manager state.
     QueryState,
     /// Gracefully terminate `ShakeWM`.
@@ -178,9 +183,12 @@ pub enum IpcResponse {
 /// Wire framing and serialization errors for IPC messages.
 #[derive(Debug, Error)]
 pub enum ProtocolError {
-    /// JSON serialization or deserialization failed.
-    #[error("IPC JSON codec error: {0}")]
-    Json(#[from] serde_json::Error),
+    /// `MessagePack` serialization failed.
+    #[error("IPC MessagePack encode error: {0}")]
+    Encode(#[from] rmp_serde::encode::Error),
+    /// `MessagePack` deserialization failed.
+    #[error("IPC MessagePack decode error: {0}")]
+    Decode(#[from] rmp_serde::decode::Error),
     /// Frame exceeded the maximum permitted payload size.
     #[error("IPC frame too large: {size} bytes (max {max} bytes)")]
     FrameTooLarge {
@@ -191,51 +199,68 @@ pub enum ProtocolError {
     },
 }
 
-/// Maximum allowed IPC message size (1 MiB).
+/// Maximum allowed IPC message payload size (1 MiB).
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Encodes a serializable IPC message as a newline-terminated JSON frame.
+/// Length-prefix header size in bytes (big-endian `u32`).
+const HEADER_LEN: usize = 4;
+
+/// Encodes a serializable IPC message as a 4-byte length-prefixed `MessagePack` frame.
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolError::Json`] if serialization fails.
+/// Returns [`ProtocolError::Encode`] if serialization fails or [`ProtocolError::FrameTooLarge`]
+/// if the serialized payload exceeds [`MAX_FRAME_BYTES`].
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, ProtocolError> {
-    let mut bytes = serde_json::to_vec(value)?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    let payload = rmp_serde::to_vec_named(value)?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            size: payload.len(),
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| ProtocolError::FrameTooLarge {
+        size: payload.len(),
+        max: MAX_FRAME_BYTES,
+    })?;
+    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
+    frame.extend_from_slice(&len_u32.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
 }
 
-/// Extracts and decodes the first newline-delimited JSON frame from `buffer`.
+/// Extracts and decodes the first length-prefixed `MessagePack` frame from `buffer`.
 ///
 /// Returns `Ok(None)` if no complete frame is available yet. Consumes the decoded frame
-/// bytes (including the trailing `\n`) from `buffer` on success.
+/// bytes from `buffer` on success.
 ///
 /// # Errors
 ///
-/// Returns [`ProtocolError::FrameTooLarge`] if `buffer` exceeds [`MAX_FRAME_BYTES`] without a
-/// delimiter, or [`ProtocolError::Json`] if the payload is malformed JSON.
+/// Returns [`ProtocolError::FrameTooLarge`] if the advertised length exceeds
+/// [`MAX_FRAME_BYTES`], or [`ProtocolError::Decode`] if the payload is malformed.
 pub fn try_decode_frame<T: for<'de> Deserialize<'de>>(
     buffer: &mut Vec<u8>,
 ) -> Result<Option<T>, ProtocolError> {
-    let Some(newline_pos) = memchr::memchr(b'\n', buffer) else {
-        if buffer.len() > MAX_FRAME_BYTES {
-            return Err(ProtocolError::FrameTooLarge {
-                size: buffer.len(),
-                max: MAX_FRAME_BYTES,
-            });
-        }
+    if buffer.len() < HEADER_LEN {
         return Ok(None);
-    };
+    }
 
-    if newline_pos > MAX_FRAME_BYTES {
+    let len_bytes: [u8; HEADER_LEN] = [buffer[0], buffer[1], buffer[2], buffer[3]];
+    let payload_len = usize::try_from(u32::from_be_bytes(len_bytes)).unwrap_or(usize::MAX);
+    if payload_len > MAX_FRAME_BYTES {
         return Err(ProtocolError::FrameTooLarge {
-            size: newline_pos,
+            size: payload_len,
             max: MAX_FRAME_BYTES,
         });
     }
 
-    let parsed = serde_json::from_slice(&buffer[..newline_pos])?;
-    buffer.drain(..=newline_pos);
+    let total_len = HEADER_LEN + payload_len;
+    if buffer.len() < total_len {
+        return Ok(None);
+    }
+
+    let parsed = rmp_serde::from_slice(&buffer[HEADER_LEN..total_len])?;
+    buffer.drain(..total_len);
     Ok(Some(parsed))
 }
 
@@ -274,8 +299,9 @@ mod tests {
 
     #[test]
     fn partial_frame_returns_none() -> Result<(), ProtocolError> {
-        let mut buf = b"{\"cmd\":\"ping\"}".to_vec();
-        let decoded: Option<IpcRequest> = try_decode_frame(&mut buf)?;
+        let full = encode_frame(&IpcRequest::Ping)?;
+        let mut partial = full[..full.len().saturating_sub(1)].to_vec();
+        let decoded: Option<IpcRequest> = try_decode_frame(&mut partial)?;
         assert_eq!(decoded, None);
         Ok(())
     }
