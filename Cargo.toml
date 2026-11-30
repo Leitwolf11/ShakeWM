@@ -62,7 +62,7 @@ cosmic-text = "0.12"
 # Tracing & optional profiling
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-tracy-client = "0.18"
+tracy-client = "0.19"
 tracing-tracy = "0.11"
 
 # Testing & benchmarking
