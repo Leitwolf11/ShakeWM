@@ -17,7 +17,6 @@ description = "IPC protocol types and wire framing shared between shakewm and sh
 workspace = true
 
 [dependencies]
-memchr.workspace = true
+rmp-serde.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true

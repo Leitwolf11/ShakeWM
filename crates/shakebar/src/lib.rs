@@ -51,6 +51,13 @@ impl Default for BarRenderer {
     }
 }
 
+/// Left margin before the first workspace pill in pixels.
+const WS_START_X: i32 = 8;
+/// Width of each workspace pill in pixels.
+const WS_PILL_W: i32 = 28;
+/// Horizontal spacing between workspace pills in pixels.
+const WS_PILL_GAP: i32 = 6;
+
 impl BarRenderer {
     /// Creates a new renderer and discovers system fonts via `cosmic-text`.
     pub fn new() -> Self {
@@ -58,6 +65,18 @@ impl BarRenderer {
             font_system: FontSystem::new(),
             swash_cache: SwashCache::new(),
         }
+    }
+
+    /// Maps an X coordinate from a `ButtonPress` on the bar window to a zero-based workspace index.
+    pub fn workspace_hit_test(x: i32, workspace_count: usize) -> Option<usize> {
+        if x < WS_START_X {
+            return None;
+        }
+        let stride = WS_PILL_W + WS_PILL_GAP;
+        let rel = x - WS_START_X;
+        let idx = usize::try_from(rel / stride).ok()?;
+        let in_pill = (rel % stride) < WS_PILL_W;
+        (idx < workspace_count && in_pill).then_some(idx)
     }
 
     /// Renders the built-in status bar for a monitor of `width` pixels.
@@ -72,9 +91,9 @@ impl BarRenderer {
         let mut pixmap = Pixmap::new(w, h)?;
         pixmap.fill(argb_to_skia(config.background));
 
-        let mut cursor_x = 8i32;
+        let mut cursor_x = WS_START_X;
         for (idx, label) in content.workspaces.iter().enumerate() {
-            let pill_w = 28i32;
+            let pill_w = WS_PILL_W;
             let pill_h = i32::try_from(h.saturating_sub(8)).unwrap_or(16).max(8);
             if idx == content.active_workspace {
                 fill_rect(
@@ -100,7 +119,7 @@ impl BarRenderer {
                 &config.font_family,
                 text_color,
             );
-            cursor_x += pill_w + 6;
+            cursor_x += pill_w + WS_PILL_GAP;
         }
 
         // Layout badge
@@ -332,5 +351,10 @@ mod tests {
             assert_eq!(titlebar.width, 600);
             assert_eq!(titlebar.height, dec_cfg.titlebar_height);
         }
+
+        assert_eq!(BarRenderer::workspace_hit_test(12, 9), Some(0));
+        assert_eq!(BarRenderer::workspace_hit_test(46, 9), Some(1));
+        assert_eq!(BarRenderer::workspace_hit_test(4, 9), None);
+        assert_eq!(BarRenderer::workspace_hit_test(500, 9), None);
     }
 }

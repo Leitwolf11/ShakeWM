@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
-use keybinds::{Action, KeybindTable};
+use keybinds::{Action, KeybindTable, parse_action};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, accept_with,
@@ -94,6 +94,13 @@ struct PointerDrag {
     start_rect: Rect,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FrameInfo {
+    frame: WindowId,
+    gc: u32,
+    width: u32,
+}
+
 #[derive(Debug)]
 struct WorkspaceState {
     layout: LayoutKind,
@@ -138,6 +145,8 @@ struct RuntimeState {
     workspaces: Vec<WorkspaceState>,
     active_workspace: WorkspaceId,
     window_titles: FxHashMap<WindowId, String>,
+    frames: FxHashMap<WindowId, FrameInfo>,
+    frame_to_client: FxHashMap<WindowId, WindowId>,
     xkb_keymap: xkb::Keymap,
     xkb_state: xkb::State,
     keybinds: KeybindTable,
@@ -211,17 +220,35 @@ impl RuntimeState {
 
         for (win, rect) in floating_list {
             self.apply_window_geometry(win, rect, border, focused);
-            let _ = self
-                .conn
-                .configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            let target = self.map_target(win);
+            let _ = self.conn.configure_window(
+                target,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            );
         }
 
         self.redraw_bar();
         let _ = self.conn.flush();
     }
 
+    fn snapshot(&self) -> WmStateSnapshot {
+        let ws = self.current_ws();
+        let mut floating: Vec<WindowId> = ws.floating.iter().copied().collect();
+        floating.sort_unstable();
+        WmStateSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            active_workspace: self.active_workspace,
+            workspace_count: self.workspaces.len(),
+            layout: ws.layout.clone(),
+            focused_window: ws.focused,
+            managed_windows: ws.windows.clone(),
+            floating_windows: floating,
+            screen: self.screen_rect,
+        }
+    }
+
     fn apply_window_geometry(
-        &self,
+        &mut self,
         win: WindowId,
         rect: Rect,
         border: u32,
@@ -229,23 +256,163 @@ impl RuntimeState {
     ) {
         let w = rect.width.saturating_sub(border * 2).max(1);
         let h = rect.height.saturating_sub(border * 2).max(1);
-        let aux = ConfigureWindowAux::new()
-            .x(rect.x)
-            .y(rect.y)
-            .width(w)
-            .height(h)
-            .border_width(border);
-        let _ = self.conn.configure_window(win, &aux);
-
         let color = if focused == Some(win) {
             self.loaded.config.decoration.border_focused
         } else {
             self.loaded.config.decoration.border_unfocused
         };
-        let _ = self.conn.change_window_attributes(
-            win,
-            &ChangeWindowAttributesAux::new().border_pixel(color & 0x00FF_FFFF),
+
+        if let Some(frame_info) = self.frames.get_mut(&win) {
+            let tb_h = self.loaded.config.decoration.titlebar_height;
+            frame_info.width = w;
+            let frame_id = frame_info.frame;
+            let _ = self.conn.configure_window(
+                frame_id,
+                &ConfigureWindowAux::new()
+                    .x(rect.x)
+                    .y(rect.y)
+                    .width(w)
+                    .height(h)
+                    .border_width(border),
+            );
+            let _ = self.conn.change_window_attributes(
+                frame_id,
+                &ChangeWindowAttributesAux::new().border_pixel(color & 0x00FF_FFFF),
+            );
+            let client_h = h.saturating_sub(tb_h).max(1);
+            let _ = self.conn.configure_window(
+                win,
+                &ConfigureWindowAux::new()
+                    .x(0)
+                    .y(tb_h.cast_signed())
+                    .width(w)
+                    .height(client_h)
+                    .border_width(0),
+            );
+            self.redraw_titlebar(win);
+        } else {
+            let aux = ConfigureWindowAux::new()
+                .x(rect.x)
+                .y(rect.y)
+                .width(w)
+                .height(h)
+                .border_width(border);
+            let _ = self.conn.configure_window(win, &aux);
+            let _ = self.conn.change_window_attributes(
+                win,
+                &ChangeWindowAttributesAux::new().border_pixel(color & 0x00FF_FFFF),
+            );
+        }
+    }
+
+    fn redraw_titlebar(&mut self, client: WindowId) {
+        let Some(&frame_info) = self.frames.get(&client) else {
+            return;
+        };
+        let title = self
+            .window_titles
+            .get(&client)
+            .map_or("Window", String::as_str);
+        let focused = self.current_ws().focused == Some(client);
+        let Some(surface) = self.bar_renderer.render_titlebar(
+            frame_info.width,
+            title,
+            focused,
+            &self.loaded.config.decoration,
+        ) else {
+            return;
+        };
+        let depth = self.conn.setup().roots[self.screen_num].root_depth;
+        let width = u16::try_from(surface.width).unwrap_or(u16::MAX);
+        let height = u16::try_from(surface.height).unwrap_or(u16::MAX);
+        let _ = self.conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            frame_info.frame,
+            frame_info.gc,
+            width,
+            height,
+            0,
+            0,
+            0,
+            depth,
+            &surface.bgra,
         );
+    }
+
+    fn ensure_frame(&mut self, client: WindowId) {
+        if !self.loaded.config.decoration.titlebar_enabled || self.frames.contains_key(&client) {
+            return;
+        }
+        let Ok(frame) = self.conn.generate_id() else {
+            return;
+        };
+        let Ok(gc) = self.conn.generate_id() else {
+            return;
+        };
+        let screen = &self.conn.setup().roots[self.screen_num];
+        let aux = CreateWindowAux::new()
+            .background_pixel(screen.black_pixel)
+            .event_mask(
+                EventMask::SUBSTRUCTURE_REDIRECT
+                    | EventMask::SUBSTRUCTURE_NOTIFY
+                    | EventMask::EXPOSURE
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::ENTER_WINDOW,
+            );
+        if self
+            .conn
+            .create_window(
+                screen.root_depth,
+                frame,
+                self.root,
+                0,
+                0,
+                100,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                screen.root_visual,
+                &aux,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let _ = self.conn.create_gc(gc, frame, &CreateGCAux::new());
+        let tb_h = i16::try_from(self.loaded.config.decoration.titlebar_height).unwrap_or(24);
+        let _ = self.conn.reparent_window(client, frame, 0, tb_h);
+        self.frames.insert(
+            client,
+            FrameInfo {
+                frame,
+                gc,
+                width: 100,
+            },
+        );
+        self.frame_to_client.insert(frame, client);
+    }
+
+    fn destroy_frame(&mut self, client: WindowId) {
+        if let Some(info) = self.frames.remove(&client) {
+            self.frame_to_client.remove(&info.frame);
+            let _ = self.conn.free_gc(info.gc);
+            let _ = self.conn.destroy_window(info.frame);
+        }
+    }
+
+    fn unframe_all_on_exit(&mut self) {
+        let pairs: Vec<(WindowId, FrameInfo)> = self.frames.drain().collect();
+        self.frame_to_client.clear();
+        for (client, info) in pairs {
+            let _ = self.conn.reparent_window(client, self.root, 0, 0);
+            let _ = self.conn.free_gc(info.gc);
+            let _ = self.conn.destroy_window(info.frame);
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn map_target(&self, client: WindowId) -> WindowId {
+        self.frames.get(&client).map_or(client, |f| f.frame)
     }
 
     fn redraw_bar(&mut self) {
@@ -270,6 +437,12 @@ impl RuntimeState {
             .and_then(|w| self.window_titles.get(&w))
             .map_or("ShakeWM", String::as_str);
 
+        let snapshot = self.snapshot();
+        let dynamic_status = self
+            .loaded
+            .eval_bar_status(&snapshot)
+            .unwrap_or_else(|| concat!("ShakeWM v", env!("CARGO_PKG_VERSION")).to_owned());
+
         let ws_labels: Vec<&str> = self
             .loaded
             .config
@@ -282,7 +455,7 @@ impl RuntimeState {
             active_workspace: self.active_workspace,
             layout_name: layout_label,
             focused_title,
-            status_text: concat!("ShakeWM v", env!("CARGO_PKG_VERSION")),
+            status_text: &dynamic_status,
         };
 
         let Some(surface) =
@@ -337,11 +510,21 @@ impl RuntimeState {
         if target >= self.workspaces.len() || target == self.active_workspace {
             return;
         }
-        for &win in &self.workspaces[self.active_workspace].windows {
+        let old_wins: Vec<WindowId> = self.workspaces[self.active_workspace]
+            .windows
+            .iter()
+            .map(|&w| self.map_target(w))
+            .collect();
+        for win in old_wins {
             let _ = self.conn.unmap_window(win);
         }
         self.active_workspace = target;
-        for &win in &self.workspaces[self.active_workspace].windows {
+        let new_wins: Vec<WindowId> = self.workspaces[self.active_workspace]
+            .windows
+            .iter()
+            .map(|&w| self.map_target(w))
+            .collect();
+        for win in new_wins {
             let _ = self.conn.map_window(win);
         }
         if let Some(focused) = self.workspaces[self.active_workspace].focused {
@@ -365,7 +548,8 @@ impl RuntimeState {
             self.current_ws_mut().windows.remove(pos);
         }
         self.current_ws_mut().focused = self.current_ws().windows.last().copied();
-        let _ = self.conn.unmap_window(win);
+        let target_win = self.map_target(win);
+        let _ = self.conn.unmap_window(target_win);
 
         let dst = &mut self.workspaces[target];
         if !dst.windows.contains(&win) {
@@ -485,7 +669,12 @@ impl RuntimeState {
                 .or_insert_with(|| default_floating_rect(work_area));
         }
 
+        self.ensure_frame(win);
+
         if target_ws == self.active_workspace {
+            if let Some(frame_info) = self.frames.get(&win) {
+                let _ = self.conn.map_window(frame_info.frame);
+            }
             let _ = self.conn.map_window(win);
             self.focus_window(win);
         } else {
@@ -496,6 +685,7 @@ impl RuntimeState {
     }
 
     fn remove_window(&mut self, win: WindowId) {
+        self.destroy_frame(win);
         let mut changed_active = false;
         for (idx, ws) in self.workspaces.iter_mut().enumerate() {
             if let Some(pos) = ws.windows.iter().position(|&w| w == win) {
@@ -625,8 +815,15 @@ impl RuntimeState {
                     self.remove_window(ev.window);
                 }
                 Event::DestroyNotify(ev) => self.remove_window(ev.window),
-                Event::EnterNotify(ev) if self.current_ws().windows.contains(&ev.event) => {
-                    self.focus_window(ev.event);
+                Event::EnterNotify(ev) => {
+                    let client = self
+                        .frame_to_client
+                        .get(&ev.event)
+                        .copied()
+                        .unwrap_or(ev.event);
+                    if self.current_ws().windows.contains(&client) {
+                        self.focus_window(client);
+                    }
                 }
                 Event::KeyPress(ev) => {
                     let sym = self
@@ -636,8 +833,30 @@ impl RuntimeState {
                         self.dispatch_action(action);
                     }
                 }
-                Event::ButtonPress(ev) if ev.child != x11rb::NONE => {
-                    self.start_pointer_drag(ev.child, ev.detail, ev.root_x, ev.root_y);
+                Event::ButtonPress(ev) if Some(ev.event) == self.bar_window => {
+                    if let Some(ws) = BarRenderer::workspace_hit_test(
+                        i32::from(ev.event_x),
+                        self.workspaces.len(),
+                    ) {
+                        self.switch_workspace(ws);
+                    }
+                }
+                Event::ButtonPress(ev) => {
+                    let target = if let Some(&client) = self.frame_to_client.get(&ev.event) {
+                        Some(client)
+                    } else if ev.child != x11rb::NONE {
+                        Some(
+                            self.frame_to_client
+                                .get(&ev.child)
+                                .copied()
+                                .unwrap_or(ev.child),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(client) = target {
+                        self.start_pointer_drag(client, ev.detail, ev.root_x, ev.root_y);
+                    }
                 }
                 Event::MotionNotify(ev) if self.drag.is_some() => {
                     self.update_pointer_drag(ev.root_x, ev.root_y);
@@ -651,6 +870,7 @@ impl RuntimeState {
                     let title = read_string_property(&self.conn, ev.window, AtomEnum::WM_NAME);
                     if !title.is_empty() {
                         self.window_titles.insert(ev.window, title);
+                        self.redraw_titlebar(ev.window);
                         self.redraw_bar();
                         let _ = self.conn.flush();
                     }
@@ -658,6 +878,12 @@ impl RuntimeState {
                 Event::Expose(ev) if Some(ev.window) == self.bar_window => {
                     self.redraw_bar();
                     let _ = self.conn.flush();
+                }
+                Event::Expose(ev) => {
+                    if let Some(&client) = self.frame_to_client.get(&ev.window) {
+                        self.redraw_titlebar(client);
+                        let _ = self.conn.flush();
+                    }
                 }
                 _ => {}
             }
@@ -736,23 +962,26 @@ impl RuntimeState {
                     message: Some(format!("spawned `{command}`")),
                 }
             }
-            IpcRequest::QueryState => {
-                let ws = self.current_ws();
-                let mut floating: Vec<WindowId> = ws.floating.iter().copied().collect();
-                floating.sort_unstable();
-                IpcResponse::State {
-                    state: WmStateSnapshot {
-                        version: env!("CARGO_PKG_VERSION").to_owned(),
-                        active_workspace: self.active_workspace,
-                        workspace_count: self.workspaces.len(),
-                        layout: ws.layout.clone(),
-                        focused_window: ws.focused,
-                        managed_windows: ws.windows.clone(),
-                        floating_windows: floating,
-                        screen: self.screen_rect,
+            IpcRequest::Dispatch { code } => {
+                let snapshot = self.snapshot();
+                match self.loaded.eval_dispatch(&code, &snapshot) {
+                    Ok(outcome) => {
+                        for action_str in outcome.actions {
+                            if let Some(action) = parse_action(&action_str) {
+                                self.dispatch_action(action);
+                            }
+                        }
+                        let message = (!outcome.value.is_empty()).then_some(outcome.value);
+                        IpcResponse::Ok { message }
+                    }
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
                     },
                 }
             }
+            IpcRequest::QueryState => IpcResponse::State {
+                state: self.snapshot(),
+            },
             IpcRequest::Quit => {
                 self.should_quit = true;
                 IpcResponse::Ok {
@@ -829,6 +1058,8 @@ impl ShakeWm {
             workspaces,
             active_workspace: 0,
             window_titles: FxHashMap::default(),
+            frames: FxHashMap::default(),
+            frame_to_client: FxHashMap::default(),
             xkb_keymap,
             xkb_state,
             keybinds,
@@ -876,6 +1107,7 @@ impl ShakeWm {
             }
         })?;
 
+        state.unframe_all_on_exit();
         let _ = std::fs::remove_file(&socket_path);
         Ok(())
     }

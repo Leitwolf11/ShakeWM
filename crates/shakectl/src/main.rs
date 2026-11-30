@@ -69,6 +69,11 @@ enum Command {
         /// Command string to execute.
         command: String,
     },
+    /// Dispatch a Rhai snippet (equivalent to `hyprctl dispatch` with Rhai syntax).
+    Dispatch {
+        /// Rhai code to evaluate (e.g. `'layout("dwindle"); workspace(2)'`).
+        code: String,
+    },
     /// Query window manager state.
     State,
     /// Terminate `shakewm`.
@@ -150,6 +155,7 @@ fn main() -> ExitCode {
         Command::MoveToWorkspace { index } => IpcRequest::MoveToWorkspace { workspace: index },
         Command::ToggleFloating => IpcRequest::ToggleFloating,
         Command::Spawn { command } => IpcRequest::Spawn { command },
+        Command::Dispatch { code } => IpcRequest::Dispatch { code },
         Command::State => IpcRequest::QueryState,
         Command::Quit => IpcRequest::Quit,
     };
