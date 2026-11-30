@@ -181,4 +181,4 @@ jobs:
         run: actionlint
 
       - name: Run zizmor
-        run: '"$HOME/.local/bin/zizmor" --pedantic .github/workflows'
+        run: zizmor --pedantic .github/workflows
