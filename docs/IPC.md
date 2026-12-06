@@ -29,6 +29,7 @@ shakectl ping
 shakectl state [--json]
 shakectl reload
 shakectl dispatch '<Rhai code>'
+shakectl completions <bash|zsh|fish|elvish|powershell|nushell>
 shakectl quit
 ```
 
