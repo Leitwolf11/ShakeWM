@@ -5,10 +5,13 @@
 //!
 //! Runtime window manager actions are executed via `shakectl dispatch '<Rhai code>'`.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::{Shell, generate};
+use clap_complete_nushell::Nushell;
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recv,
     send, socket_with,
@@ -48,8 +51,36 @@ enum Command {
     },
     /// Query window manager state (monitors, workspaces, windows, layout).
     State,
+    /// Generate shell completion scripts (Bash, Zsh, Fish, Elvish, PowerShell, Nushell).
+    Completions {
+        /// Target shell to generate completions for.
+        shell: CompletionShell,
+    },
     /// Terminate `shakewm`.
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Elvish,
+    Fish,
+    Nushell,
+    #[value(name = "powershell")]
+    PowerShell,
+    Zsh,
+}
+
+fn write_completions(shell: CompletionShell, out: &mut impl Write) {
+    let mut cmd = Cli::command();
+    match shell {
+        CompletionShell::Bash => generate(Shell::Bash, &mut cmd, "shakectl", out),
+        CompletionShell::Elvish => generate(Shell::Elvish, &mut cmd, "shakectl", out),
+        CompletionShell::Fish => generate(Shell::Fish, &mut cmd, "shakectl", out),
+        CompletionShell::PowerShell => generate(Shell::PowerShell, &mut cmd, "shakectl", out),
+        CompletionShell::Zsh => generate(Shell::Zsh, &mut cmd, "shakectl", out),
+        CompletionShell::Nushell => generate(Nushell, &mut cmd, "shakectl", out),
+    }
 }
 
 #[derive(Debug, Error)]
@@ -93,15 +124,27 @@ fn send_request(socket_path: &Path, request: &IpcRequest) -> Result<IpcResponse,
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let socket = cli.socket.unwrap_or_else(|| default_socket_path(None));
 
     let request = match cli.command {
+        Command::Completions { shell } => {
+            let mut buf = Vec::new();
+            write_completions(shell, &mut buf);
+            if let Err(err) = std::io::stdout().write_all(&buf)
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                eprintln!("shakectl: failed to write completions: {err}");
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
         Command::Ping => IpcRequest::Ping,
         Command::Reload => IpcRequest::Reload,
         Command::Dispatch { code } => IpcRequest::Dispatch { code },
         Command::State => IpcRequest::QueryState,
         Command::Quit => IpcRequest::Quit,
     };
+
+    let socket = cli.socket.unwrap_or_else(|| default_socket_path(None));
 
     match send_request(&socket, &request) {
         Ok(resp) => {
@@ -139,6 +182,30 @@ fn main() -> ExitCode {
                 socket.display()
             );
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_completions_for_all_supported_shells() {
+        for shell in [
+            CompletionShell::Bash,
+            CompletionShell::Elvish,
+            CompletionShell::Fish,
+            CompletionShell::Nushell,
+            CompletionShell::PowerShell,
+            CompletionShell::Zsh,
+        ] {
+            let mut buf = Vec::new();
+            write_completions(shell, &mut buf);
+            let script = String::from_utf8_lossy(&buf);
+            assert!(!script.is_empty());
+            assert!(script.contains("shakectl"));
+            assert!(script.contains("dispatch"));
         }
     }
 }
