@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 license = "BSD-2-Clause OR ISC"
@@ -25,11 +25,11 @@ categories = ["gui", "os::unix-apis"]
 
 [workspace.dependencies]
 # Internal crates
-shakewm-protocol = { path = "crates/shakewm-protocol", version = "0.4.1" }
-shakewm-layout = { path = "crates/shakewm-layout", version = "0.4.1" }
-shakewm-config = { path = "crates/shakewm-config", version = "0.4.1" }
-shakebar = { path = "crates/shakebar", version = "0.4.1" }
-shakewm-core = { path = "crates/shakewm-core", version = "0.4.1" }
+shakewm-protocol = { path = "crates/shakewm-protocol", version = "0.5.0" }
+shakewm-layout = { path = "crates/shakewm-layout", version = "0.5.0" }
+shakewm-config = { path = "crates/shakewm-config", version = "0.5.0" }
+shakebar = { path = "crates/shakebar", version = "0.5.0" }
+shakewm-core = { path = "crates/shakewm-core", version = "0.5.0" }
 
 # X11, input, event loop & OS
 x11rb = { version = "0.13", features = ["randr", "xkb", "shm", "render", "shape", "cursor", "resource_manager"] }
