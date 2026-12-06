@@ -22,7 +22,10 @@ use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use ewmh::{EwmhState, Strut, apply_struts};
 use keybinds::{Action, KeybindTable, parse_action};
-use monitors::{cycle_monitor_index, discover_monitors, enable_randr_events};
+use monitors::{
+    WorkspaceSwitch, assign_workspace_to_monitor, cycle_monitor_index, discover_monitors,
+    enable_randr_events, reconcile_monitors,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, accept_with,
@@ -105,6 +108,12 @@ struct FrameInfo {
     width: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BarWindow {
+    window: WindowId,
+    gc: u32,
+}
+
 #[derive(Debug)]
 struct WorkspaceState {
     layout: LayoutKind,
@@ -145,8 +154,7 @@ struct RuntimeState {
     monitors: Vec<MonitorInfo>,
     active_monitor: usize,
     dock_struts: FxHashMap<WindowId, Strut>,
-    bar_window: Option<WindowId>,
-    bar_gc: Option<u32>,
+    bars: Vec<BarWindow>,
     bar_renderer: BarRenderer,
     config_path: PathBuf,
     loaded: LoadedConfig,
@@ -179,10 +187,21 @@ impl RuntimeState {
             .map_or(self.screen_rect, |m| m.rect)
     }
 
-    fn work_area(&self) -> Rect {
-        let mon = self.active_monitor_rect();
+    fn work_area_for_monitor(&self, mon_idx: usize) -> Rect {
+        let mon = self
+            .monitors
+            .get(mon_idx)
+            .map_or(self.screen_rect, |m| m.rect);
+        let ws_idx = self
+            .monitors
+            .get(mon_idx)
+            .map_or(self.active_workspace, |m| m.active_workspace);
+        let has_fullscreen = self
+            .workspaces
+            .get(ws_idx)
+            .is_some_and(|ws| ws.fullscreen.is_some());
         let mut struts: Vec<Strut> = self.dock_struts.values().copied().collect();
-        if self.loaded.config.bar.enabled && self.current_ws().fullscreen.is_none() {
+        if self.loaded.config.bar.enabled && !has_fullscreen {
             struts.push(Strut {
                 top: self.loaded.config.bar.height,
                 ..Strut::default()
@@ -191,69 +210,86 @@ impl RuntimeState {
         apply_struts(mon, &struts)
     }
 
+    fn work_area(&self) -> Rect {
+        self.work_area_for_monitor(self.active_monitor)
+    }
+
+    fn is_workspace_visible(&self, ws_idx: WorkspaceId) -> bool {
+        self.monitors.iter().any(|m| m.active_workspace == ws_idx)
+    }
+
     fn relayout(&mut self) {
         #[cfg(feature = "tracy")]
         let _span = tracy_client::span!("relayout");
 
-        if let Some(fs_win) = self.current_ws().fullscreen {
-            let mon = self.active_monitor_rect();
-            if let Some(bar_win) = self.bar_window {
-                let _ = self.conn.unmap_window(bar_win);
-            }
-            self.apply_fullscreen_geometry(fs_win, mon);
-            self.sync_ewmh();
-            let _ = self.conn.flush();
-            return;
-        }
-
-        let work_area = self.work_area();
-        let params = LayoutParams {
-            work_area,
-            outer_gap: self.loaded.config.outer_gap,
-            inner_gap: self.loaded.config.inner_gap,
-            master_ratio: self.loaded.config.master_ratio,
-            master_count: self.loaded.config.master_count,
-        };
-
-        let ws = &self.workspaces[self.active_workspace];
-        let tiled = ws.tiled_windows();
-        let layout = ws.layout.clone();
-        let focused = ws.focused;
-        let floating_list: Vec<(WindowId, Rect)> = ws
-            .windows
-            .iter()
-            .copied()
-            .filter(|w| ws.floating.contains(w))
-            .map(|w| {
-                let rect = ws
-                    .floating_rects
-                    .get(&w)
-                    .copied()
-                    .unwrap_or_else(|| default_floating_rect(work_area));
-                (w, rect)
-            })
-            .collect();
-
-        let placements = self
-            .layout_engine
-            .arrange(&layout, &tiled, params, Some(&self.loaded));
-
         let border = self.loaded.config.decoration.border_width;
-        for placement in placements {
-            self.apply_window_geometry(placement.window, placement.rect, border, focused);
-        }
+        let monitor_count = self.monitors.len();
 
-        for (win, rect) in floating_list {
-            self.apply_window_geometry(win, rect, border, focused);
-            let target = self.map_target(win);
-            let _ = self.conn.configure_window(
-                target,
-                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-            );
+        for mon_idx in 0..monitor_count {
+            let mon_rect = self.monitors[mon_idx].rect;
+            let ws_idx = self.monitors[mon_idx].active_workspace;
+            if ws_idx >= self.workspaces.len() {
+                continue;
+            }
+
+            if let Some(fs_win) = self.workspaces[ws_idx].fullscreen {
+                if let Some(bar) = self.bars.get(mon_idx) {
+                    let _ = self.conn.unmap_window(bar.window);
+                }
+                self.apply_fullscreen_geometry(fs_win, mon_rect);
+                continue;
+            }
+
+            let work_area = self.work_area_for_monitor(mon_idx);
+            let params = LayoutParams {
+                work_area,
+                outer_gap: self.loaded.config.outer_gap,
+                inner_gap: self.loaded.config.inner_gap,
+                master_ratio: self.loaded.config.master_ratio,
+                master_count: self.loaded.config.master_count,
+            };
+
+            let ws = &self.workspaces[ws_idx];
+            let tiled = ws.tiled_windows();
+            let layout = ws.layout.clone();
+            let focused = (mon_idx == self.active_monitor)
+                .then_some(ws.focused)
+                .flatten();
+            let floating_list: Vec<(WindowId, Rect)> = ws
+                .windows
+                .iter()
+                .copied()
+                .filter(|w| ws.floating.contains(w))
+                .map(|w| {
+                    let rect = ws
+                        .floating_rects
+                        .get(&w)
+                        .copied()
+                        .unwrap_or_else(|| default_floating_rect(work_area));
+                    (w, rect)
+                })
+                .collect();
+
+            let placements =
+                self.layout_engine
+                    .arrange(&layout, &tiled, params, Some(&self.loaded));
+
+            for placement in placements {
+                self.apply_window_geometry(placement.window, placement.rect, border, focused);
+            }
+
+            for (win, rect) in floating_list {
+                self.apply_window_geometry(win, rect, border, focused);
+                let target = self.map_target(win);
+                let _ = self.conn.configure_window(
+                    target,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                );
+            }
         }
 
         self.sync_ewmh();
-        self.redraw_bar();
+        self.redraw_bars();
         let _ = self.conn.flush();
     }
 
@@ -493,17 +529,66 @@ impl RuntimeState {
         self.frames.get(&client).map_or(client, |f| f.frame)
     }
 
-    fn redraw_bar(&mut self) {
-        let (Some(bar_win), Some(gc)) = (self.bar_window, self.bar_gc) else {
+    fn sync_bar_windows(&mut self) {
+        let bar_h = self.loaded.config.bar.height.max(1);
+        while self.bars.len() > self.monitors.len() {
+            if let Some(bar) = self.bars.pop() {
+                let _ = self.conn.free_gc(bar.gc);
+                let _ = self.conn.destroy_window(bar.window);
+            }
+        }
+        for mon_idx in 0..self.monitors.len() {
+            let mon = self.monitors[mon_idx].rect;
+            if let Some(bar) = self.bars.get(mon_idx) {
+                let _ = self.conn.configure_window(
+                    bar.window,
+                    &ConfigureWindowAux::new()
+                        .x(mon.x)
+                        .y(mon.y)
+                        .width(mon.width)
+                        .height(bar_h),
+                );
+            } else if let Ok(bar) =
+                create_bar_window(&self.conn, self.screen_num, self.root, mon, bar_h)
+            {
+                self.bars.push(bar);
+            }
+        }
+    }
+
+    fn cleanup_bars(&mut self) {
+        for bar in self.bars.drain(..) {
+            let _ = self.conn.free_gc(bar.gc);
+            let _ = self.conn.destroy_window(bar.window);
+        }
+    }
+
+    fn redraw_bars(&mut self) {
+        for mon_idx in 0..self.bars.len().min(self.monitors.len()) {
+            self.redraw_bar_for_monitor(mon_idx);
+        }
+    }
+
+    fn redraw_bar_for_monitor(&mut self, mon_idx: usize) {
+        let Some(&bar) = self.bars.get(mon_idx) else {
             return;
         };
-        if !self.loaded.config.bar.enabled {
-            let _ = self.conn.unmap_window(bar_win);
+        let Some(mon) = self.monitors.get(mon_idx) else {
+            return;
+        };
+        let ws_idx = mon.active_workspace;
+        let has_fullscreen = self
+            .workspaces
+            .get(ws_idx)
+            .is_some_and(|ws| ws.fullscreen.is_some());
+        if !self.loaded.config.bar.enabled || has_fullscreen {
+            let _ = self.conn.unmap_window(bar.window);
             return;
         }
-        let _ = self.conn.map_window(bar_win);
+        let _ = self.conn.map_window(bar.window);
 
-        let ws = &self.workspaces[self.active_workspace];
+        let mon_width = mon.rect.width;
+        let ws = &self.workspaces[ws_idx];
         let layout_label = match &ws.layout {
             LayoutKind::MasterStack => "[M-S]",
             LayoutKind::Dwindle => "[DWN]",
@@ -530,7 +615,7 @@ impl RuntimeState {
             .collect();
         let content = BarContent {
             workspaces: &ws_labels,
-            active_workspace: self.active_workspace,
+            active_workspace: ws_idx,
             layout_name: layout_label,
             focused_title,
             status_text: &dynamic_status,
@@ -538,7 +623,7 @@ impl RuntimeState {
 
         let Some(surface) =
             self.bar_renderer
-                .render_bar(self.screen_rect.width, &self.loaded.config.bar, &content)
+                .render_bar(mon_width, &self.loaded.config.bar, &content)
         else {
             return;
         };
@@ -548,8 +633,8 @@ impl RuntimeState {
         let height = u16::try_from(surface.height).unwrap_or(u16::MAX);
         let _ = self.conn.put_image(
             ImageFormat::Z_PIXMAP,
-            bar_win,
-            gc,
+            bar.window,
+            bar.gc,
             width,
             height,
             0,
@@ -585,26 +670,32 @@ impl RuntimeState {
     }
 
     fn switch_workspace(&mut self, target: WorkspaceId) {
-        if target >= self.workspaces.len() || target == self.active_workspace {
+        if target >= self.workspaces.len() {
             return;
         }
-        let old_wins: Vec<WindowId> = self.workspaces[self.active_workspace]
-            .windows
-            .iter()
-            .map(|&w| self.map_target(w))
-            .collect();
-        for win in old_wins {
-            let _ = self.conn.unmap_window(win);
+        match assign_workspace_to_monitor(&mut self.monitors, self.active_monitor, target) {
+            WorkspaceSwitch::NoChange => return,
+            WorkspaceSwitch::Swapped { .. } => {}
+            WorkspaceSwitch::Replaced { hidden, shown } => {
+                let old_wins: Vec<WindowId> = self.workspaces[hidden]
+                    .windows
+                    .iter()
+                    .map(|&w| self.map_target(w))
+                    .collect();
+                for win in old_wins {
+                    let _ = self.conn.unmap_window(win);
+                }
+                let new_wins: Vec<WindowId> = self.workspaces[shown]
+                    .windows
+                    .iter()
+                    .map(|&w| self.map_target(w))
+                    .collect();
+                for win in new_wins {
+                    let _ = self.conn.map_window(win);
+                }
+            }
         }
         self.active_workspace = target;
-        let new_wins: Vec<WindowId> = self.workspaces[self.active_workspace]
-            .windows
-            .iter()
-            .map(|&w| self.map_target(w))
-            .collect();
-        for win in new_wins {
-            let _ = self.conn.map_window(win);
-        }
         if let Some(focused) = self.workspaces[self.active_workspace].focused {
             let _ =
                 self.conn
@@ -627,7 +718,11 @@ impl RuntimeState {
         }
         self.current_ws_mut().focused = self.current_ws().windows.last().copied();
         let target_win = self.map_target(win);
-        let _ = self.conn.unmap_window(target_win);
+        if self.is_workspace_visible(target) {
+            let _ = self.conn.map_window(target_win);
+        } else {
+            let _ = self.conn.unmap_window(target_win);
+        }
 
         let dst = &mut self.workspaces[target];
         if !dst.windows.contains(&win) {
@@ -682,22 +777,15 @@ impl RuntimeState {
             return;
         }
         self.active_monitor = next;
-        if let Some(bar_win) = self.bar_window {
-            let mon = self.active_monitor_rect();
-            let _ = self.conn.configure_window(
-                bar_win,
-                &ConfigureWindowAux::new()
-                    .x(mon.x)
-                    .y(mon.y)
-                    .width(mon.width)
-                    .height(self.loaded.config.bar.height),
-            );
-        }
         if let Some(mon_ws) = self.monitors.get(next).map(|m| m.active_workspace)
             && mon_ws < self.workspaces.len()
         {
-            self.switch_workspace(mon_ws);
-            return;
+            self.active_workspace = mon_ws;
+        }
+        if let Some(focused) = self.current_ws().focused {
+            let _ =
+                self.conn
+                    .set_input_focus(InputFocus::POINTER_ROOT, focused, x11rb::CURRENT_TIME);
         }
         self.relayout();
     }
@@ -722,20 +810,35 @@ impl RuntimeState {
     }
 
     fn refresh_monitors(&mut self) {
-        self.monitors = discover_monitors(&self.conn, self.root, self.screen_rect);
+        let ws_count = self.workspaces.len();
+        let mut discovered = discover_monitors(&self.conn, self.root, self.screen_rect, ws_count);
+        reconcile_monitors(&self.monitors, &mut discovered, ws_count);
+        self.monitors = discovered;
         if self.active_monitor >= self.monitors.len() {
             self.active_monitor = 0;
         }
-        if let Some(bar_win) = self.bar_window {
-            let mon = self.active_monitor_rect();
-            let _ = self.conn.configure_window(
-                bar_win,
-                &ConfigureWindowAux::new()
-                    .x(mon.x)
-                    .y(mon.y)
-                    .width(mon.width)
-                    .height(self.loaded.config.bar.height),
-            );
+        if let Some(ws) = self
+            .monitors
+            .get(self.active_monitor)
+            .map(|m| m.active_workspace)
+        {
+            self.active_workspace = ws;
+        }
+        self.sync_bar_windows();
+        for ws_idx in 0..self.workspaces.len() {
+            let visible = self.is_workspace_visible(ws_idx);
+            let wins: Vec<WindowId> = self.workspaces[ws_idx]
+                .windows
+                .iter()
+                .map(|&w| self.map_target(w))
+                .collect();
+            for win in wins {
+                if visible {
+                    let _ = self.conn.map_window(win);
+                } else {
+                    let _ = self.conn.unmap_window(win);
+                }
+            }
         }
         self.relayout();
     }
@@ -842,15 +945,20 @@ impl RuntimeState {
 
         self.ensure_frame(win);
 
-        if target_ws == self.active_workspace {
+        if self.is_workspace_visible(target_ws) {
             if let Some(frame_info) = self.frames.get(&win) {
                 let _ = self.conn.map_window(frame_info.frame);
             }
             let _ = self.conn.map_window(win);
-            self.focus_window(win);
+            if target_ws == self.active_workspace {
+                self.focus_window(win);
+            } else {
+                self.workspaces[target_ws].focused = Some(win);
+                self.relayout();
+            }
         } else {
             self.workspaces[target_ws].focused = Some(win);
-            self.redraw_bar();
+            self.redraw_bars();
             let _ = self.conn.flush();
         }
     }
@@ -861,7 +969,9 @@ impl RuntimeState {
             return;
         }
         self.destroy_frame(win);
-        let mut changed_active = false;
+        let mut changed_visible = false;
+        let visible_ws: Vec<WorkspaceId> =
+            self.monitors.iter().map(|m| m.active_workspace).collect();
         for (idx, ws) in self.workspaces.iter_mut().enumerate() {
             if let Some(pos) = ws.windows.iter().position(|&w| w == win) {
                 ws.windows.remove(pos);
@@ -873,13 +983,13 @@ impl RuntimeState {
                 if ws.focused == Some(win) {
                     ws.focused = ws.windows.last().copied();
                 }
-                if idx == self.active_workspace {
-                    changed_active = true;
+                if visible_ws.contains(&idx) {
+                    changed_visible = true;
                 }
             }
         }
         self.window_titles.remove(&win);
-        if changed_active {
+        if changed_visible {
             self.relayout();
         }
     }
@@ -984,7 +1094,8 @@ impl RuntimeState {
         root_x: i16,
         root_y: i16,
     ) {
-        if Some(event_win) == self.bar_window {
+        if let Some(mon_idx) = self.bars.iter().position(|b| b.window == event_win) {
+            self.active_monitor = mon_idx;
             if let Some(ws) =
                 BarRenderer::workspace_hit_test(i32::from(event_x), self.workspaces.len())
             {
@@ -1049,7 +1160,19 @@ impl RuntimeState {
                         .get(&ev.event)
                         .copied()
                         .unwrap_or(ev.event);
-                    if self.current_ws().windows.contains(&client) {
+                    if let Some((mon_idx, ws_idx)) = self
+                        .monitors
+                        .iter()
+                        .enumerate()
+                        .find(|(_, m)| {
+                            self.workspaces
+                                .get(m.active_workspace)
+                                .is_some_and(|ws| ws.windows.contains(&client))
+                        })
+                        .map(|(idx, m)| (idx, m.active_workspace))
+                    {
+                        self.active_monitor = mon_idx;
+                        self.active_workspace = ws_idx;
                         self.focus_window(client);
                     }
                 }
@@ -1082,7 +1205,7 @@ impl RuntimeState {
                     if !title.is_empty() {
                         self.window_titles.insert(ev.window, title);
                         self.redraw_titlebar(ev.window);
-                        self.redraw_bar();
+                        self.redraw_bars();
                         let _ = self.conn.flush();
                     }
                 }
@@ -1092,12 +1215,11 @@ impl RuntimeState {
                 Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
                     self.refresh_monitors();
                 }
-                Event::Expose(ev) if Some(ev.window) == self.bar_window => {
-                    self.redraw_bar();
-                    let _ = self.conn.flush();
-                }
                 Event::Expose(ev) => {
-                    if let Some(&client) = self.frame_to_client.get(&ev.window) {
+                    if let Some(mon_idx) = self.bars.iter().position(|b| b.window == ev.window) {
+                        self.redraw_bar_for_monitor(mon_idx);
+                        let _ = self.conn.flush();
+                    } else if let Some(&client) = self.frame_to_client.get(&ev.window) {
                         self.redraw_titlebar(client);
                         let _ = self.conn.flush();
                     }
@@ -1111,7 +1233,7 @@ impl RuntimeState {
         self.workspaces
             .iter()
             .enumerate()
-            .any(|(idx, ws)| idx != self.active_workspace && ws.windows.contains(&win))
+            .any(|(idx, ws)| !self.is_workspace_visible(idx) && ws.windows.contains(&win))
     }
 
     fn handle_ipc(&mut self, request: IpcRequest) -> IpcResponse {
@@ -1186,18 +1308,15 @@ impl ShakeWm {
         keybinds.grab_all(&conn, root, &xkb_keymap);
         grab_pointer_buttons(&conn, root);
 
+        let ws_count = loaded.config.workspaces.len().max(1);
+        let workspaces = (0..ws_count)
+            .map(|_| WorkspaceState::new(loaded.config.default_layout.clone()))
+            .collect();
+
         let ewmh = EwmhState::init(&conn, root, screen_num)?;
         ewmh.update_desktops(&conn, root, &loaded.config.workspaces);
         enable_randr_events(&conn, root);
-        let monitors = discover_monitors(&conn, root, screen_rect);
-
-        let (bar_window, bar_gc) = create_bar_window(
-            &conn,
-            screen_num,
-            root,
-            monitors.first().map_or(screen_rect.width, |m| m.rect.width),
-            loaded.config.bar.height,
-        )?;
+        let monitors = discover_monitors(&conn, root, screen_rect, ws_count);
 
         let socket_path = self
             .options
@@ -1206,11 +1325,7 @@ impl ShakeWm {
         let listener = bind_ipc_socket(&socket_path)?;
         tracing::info!(socket = %socket_path.display(), "ShakeWM IPC listening");
 
-        let ws_count = loaded.config.workspaces.len().max(1);
-        let workspaces = (0..ws_count)
-            .map(|_| WorkspaceState::new(loaded.config.default_layout.clone()))
-            .collect();
-
+        let active_workspace = monitors.first().map_or(0, |m| m.active_workspace);
         let mut state = RuntimeState {
             conn,
             screen_num,
@@ -1220,15 +1335,14 @@ impl ShakeWm {
             monitors,
             active_monitor: 0,
             dock_struts: FxHashMap::default(),
-            bar_window: Some(bar_window),
-            bar_gc: Some(bar_gc),
+            bars: Vec::new(),
             bar_renderer: BarRenderer::new(),
             config_path,
             loaded,
             watcher,
             layout_engine: LayoutEngine::new(),
             workspaces,
-            active_workspace: 0,
+            active_workspace,
             window_titles: FxHashMap::default(),
             frames: FxHashMap::default(),
             frame_to_client: FxHashMap::default(),
@@ -1238,6 +1352,7 @@ impl ShakeWm {
             drag: None,
             should_quit: false,
         };
+        state.sync_bar_windows();
         state.relayout();
 
         let mut event_loop: EventLoop<'_, RuntimeState> = EventLoop::try_new()?;
@@ -1280,6 +1395,7 @@ impl ShakeWm {
         })?;
 
         state.unframe_all_on_exit();
+        state.cleanup_bars();
         state.ewmh.cleanup(&state.conn);
         let _ = std::fs::remove_file(&socket_path);
         Ok(())
@@ -1407,9 +1523,9 @@ fn create_bar_window(
     conn: &RustConnection,
     screen_num: usize,
     root: WindowId,
-    width: u32,
+    monitor: Rect,
     height: u32,
-) -> Result<(WindowId, u32), WmError> {
+) -> Result<BarWindow, WmError> {
     let win = conn.generate_id()?;
     let gc = conn.generate_id()?;
     let screen = &conn.setup().roots[screen_num];
@@ -1421,9 +1537,9 @@ fn create_bar_window(
         screen.root_depth,
         win,
         root,
-        0,
-        0,
-        u16::try_from(width).unwrap_or(u16::MAX),
+        i16::try_from(monitor.x).unwrap_or(0),
+        i16::try_from(monitor.y).unwrap_or(0),
+        u16::try_from(monitor.width).unwrap_or(u16::MAX),
         u16::try_from(height.max(1)).unwrap_or(28),
         0,
         WindowClass::INPUT_OUTPUT,
@@ -1433,7 +1549,7 @@ fn create_bar_window(
     conn.create_gc(gc, win, &CreateGCAux::new())?;
     conn.map_window(win)?;
     conn.flush()?;
-    Ok((win, gc))
+    Ok(BarWindow { window: win, gc })
 }
 
 fn bind_ipc_socket(path: &Path) -> Result<OwnedFd, WmError> {
