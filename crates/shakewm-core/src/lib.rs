@@ -1461,7 +1461,7 @@ fn read_string_property(conn: &RustConnection, win: WindowId, atom: AtomEnum) ->
     conn.get_property(false, win, atom, AtomEnum::STRING, 0, 256)
         .ok()
         .and_then(|c| c.reply().ok())
-        .map_or_default(|reply| {
+        .map_or_else(String::new, |reply| {
             String::from_utf8_lossy(&reply.value)
                 .replace('\0', " ")
                 .trim()

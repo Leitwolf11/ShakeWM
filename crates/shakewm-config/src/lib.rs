@@ -296,7 +296,9 @@ impl LoadedConfig {
         } else {
             result.to_string()
         };
-        let actions = queue.lock().map_or_default(|guard| guard.clone());
+        let actions = queue
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone());
 
         Ok(DispatchOutcome { value, actions })
     }
