@@ -32,7 +32,7 @@ shakebar = { path = "crates/shakebar", version = "0.5.2" }
 shakewm-core = { path = "crates/shakewm-core", version = "0.5.2" }
 
 # X11, input, event loop & OS
-x11rb = { version = "0.13", features = ["randr", "xkb", "shm", "render", "shape", "cursor", "resource_manager"] }
+x11rb = { version = "0.14", features = ["randr", "xkb", "shm", "render", "shape", "cursor", "resource_manager"] }
 xkbcommon = { version = "0.8", features = ["x11"] }
 calloop = "0.14"
 rustix = { version = "1.0", features = ["fs", "net", "process", "event", "time", "pipe"] }
