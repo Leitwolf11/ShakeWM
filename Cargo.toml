@@ -40,7 +40,7 @@ rustix = { version = "1.0", features = ["fs", "net", "process", "event", "time",
 # Configuration, scripting & diagnostics
 rhai = { version = "1.21", features = ["sync", "serde", "metadata"] }
 ariadne = "0.5"
-notify = "8.0"
+notify = "9.0"
 
 # Serialization, CLI & errors
 serde = { version = "1.0", features = ["derive"] }
