@@ -212,6 +212,9 @@ impl BarRenderer {
         font_family: &str,
         argb: u32,
     ) {
+        if self.font_system.db().is_empty() {
+            return;
+        }
         #[expect(clippy::cast_precision_loss)]
         let size = (font_size.max(8)) as f32;
         let metrics = Metrics::new(size, size * 1.2);
