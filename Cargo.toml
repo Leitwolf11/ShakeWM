@@ -65,7 +65,7 @@ cosmic-text = "0.19"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracy-client = "0.18"
-tracing-tracy = "0.11"
+tracing-tracy = "0.12"
 
 # Testing & benchmarking
 criterion = { version = "0.5", features = ["html_reports"] }
