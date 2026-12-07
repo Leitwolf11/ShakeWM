@@ -223,12 +223,8 @@ impl BarRenderer {
         };
         let attrs = Attrs::new().family(family);
         #[expect(clippy::cast_precision_loss)]
-        buffer.set_size(
-            &mut self.font_system,
-            Some(pixmap.width() as f32),
-            Some(pixmap.height() as f32),
-        );
-        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.set_size(Some(pixmap.width() as f32), Some(pixmap.height() as f32));
+        buffer.set_text(text, &attrs, Shaping::Advanced, None);
         buffer.shape_until_scroll(&mut self.font_system, false);
 
         let r = ((argb >> 16) & 0xFF) as u8;
