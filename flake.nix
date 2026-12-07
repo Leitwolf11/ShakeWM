@@ -19,7 +19,7 @@
         {
           packages.default = pkgs.rustPlatform.buildRustPackage {
             pname = "shakewm";
-            version = "0.5.1";
+            version = "0.5.2";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
